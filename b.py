@@ -213,8 +213,6 @@ def is_google(url):
 # TASK MODE (AI can build scripts / code / documents on request)
 # ============================================================
 
-TASK_MAX_TOKENS = 4000
-TASK_MIN_TIMEOUT = 90
 
 TASK_INSTRUCTION = (
     "TASK MODE: The user is asking you to create or do something (script, code, "
@@ -619,18 +617,6 @@ _ROMAN_HINDI = {
 }
 
 
-def trim_to_limit(text, max_chars):
-    """Hard cap (~4 chars per token) that cuts at a sentence end when possible."""
-    if len(text) <= max_chars:
-        return text
-    cut = text[:max_chars]
-    best = max(cut.rfind(ch) for ch in (".", "!", "?", "।", "\n"))
-    if best >= max_chars * 0.5:
-        return cut[:best + 1].rstrip()
-    space = cut.rfind(" ")
-    return (cut[:space] if space > 0 else cut).rstrip() + "…"
-
-
 def ask_xkiro(user_id, user_text):
 
     add_history(user_id, "user", user_text)
@@ -653,15 +639,6 @@ def ask_xkiro(user_id, user_text):
 
         provider_name = provider["name"]
 
-        # Token limit: normal chat uses "Max tokens", task/code replies use
-        # "Task max tokens" (both editable per provider).
-        limit = provider.get("max_tokens", 200)
-        if task:
-            limit = provider.get("task_max_tokens", TASK_MAX_TOKENS)
-        # Gemini counts its internal "thinking" tokens inside the limit, so give
-        # it headroom; the visible reply is still trimmed to the real limit below.
-        api_limit = limit + (400 if is_google(provider["url"]) else 0)
-
         headers = {
             "Authorization": f"Bearer {provider['key']}",
             "Content-Type": "application/json",
@@ -674,7 +651,6 @@ def ask_xkiro(user_id, user_text):
                 "messages": [
                     {"role": "system", "content": get_system_prompt() + "\n\n" + language_instruction + (("\n\n" + extra_instruction) if extra_instruction else "")},
                 ] + context_history,
-                "max_tokens": api_limit,
                 "stream": False,
             }
 
@@ -682,22 +658,13 @@ def ask_xkiro(user_id, user_text):
                 payload["reasoning_effort"] = "low"   # much faster replies
 
             try:
-                call_timeout = max(provider.get("timeout", 30), TASK_MIN_TIMEOUT) if task else provider.get("timeout", 30)
-                response = post_json(provider["url"], headers, payload, call_timeout)
-
-                # Newer OpenAI models reject "max_tokens" and want "max_completion_tokens".
-                if (
-                    response.status_code == 400
-                    and "max_completion_tokens" in response.text.lower()
-                    and "max_tokens" in payload
-                ):
-                    payload["max_completion_tokens"] = payload.pop("max_tokens")
-                    response = post_json(provider["url"], headers, payload, call_timeout)
+                # No timeout: wait as long as it takes for the provider to answer.
+                response = post_json(provider["url"], headers, payload, None)
 
                 if response.status_code in {408, 429, 500, 502, 503, 504}:
                     # Often a transient "server busy" - retry this same model once.
                     time.sleep(0.6)
-                    response = post_json(provider["url"], headers, payload, call_timeout)
+                    response = post_json(provider["url"], headers, payload, None)
 
                 if response.status_code != 200:
                     last_error = f"{provider['name']} / {model_name}: HTTP {response.status_code}"
@@ -727,9 +694,6 @@ def ask_xkiro(user_id, user_text):
                 if not reply:
                     last_error = f"{provider['name']} / {model_name}: empty response"
                     continue
-
-                if not task:
-                    reply = trim_to_limit(reply, limit * 4)
 
                 reply = ensure_ai_identity(user_text, reply)
                 add_history(user_id, "assistant", reply[:3000])
@@ -896,14 +860,79 @@ def status_keyboard():
     ])
 
 
+# ============================================================
+# AUTO-CLEANUP: only the latest control-panel message stays in the chat.
+# Any new action (a command, a button, typing an answer) removes the
+# previous message - both the owner's own message and the bot's.
+# ============================================================
+
+AUTO_DELETE_SECONDS = 10
+pending_deletes = {}   # (chat_id, message_id) -> asyncio.Task
+
+
+def schedule_delete(context, chat_id, message_id, delay=AUTO_DELETE_SECONDS):
+    key = (chat_id, message_id)
+    old = pending_deletes.pop(key, None)
+    if old:
+        old.cancel()
+
+    async def _runner():
+        try:
+            await asyncio.sleep(delay)
+            await context.bot.delete_message(chat_id=chat_id, message_id=message_id)
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            pass
+        finally:
+            pending_deletes.pop(key, None)
+
+    pending_deletes[key] = asyncio.create_task(_runner())
+
+
+async def send_persist(context, chat_id, coro):
+    """A message WITH buttons: sent as-is and never auto-deleted or replaced."""
+    return await coro
+
+
+async def send_ephemeral(context, chat_id, coro, delay=AUTO_DELETE_SECONDS):
+    """A plain message WITHOUT buttons (a prompt, confirmation, test result):
+    auto-deletes itself if the user takes no further action within `delay`
+    seconds. Button messages are never touched by this."""
+    msg = await coro
+    try:
+        schedule_delete(context, chat_id, msg.message_id, delay)
+    except Exception:
+        pass
+    return msg
+
+
+async def edit_panel(context, query, text, markup):
+    """Button menus are edited in place and are never deleted."""
+    try:
+        await query.edit_message_text(text, reply_markup=markup)
+    except Exception:
+        pass
+
+
+async def delete_command(update):
+    """Deletes the owner's own /start, /providers, /settings, /cancel message."""
+    try:
+        await update.message.delete()
+    except Exception:
+        pass
+
+
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     if not user or user.id != MY_USER_ID:
         return
-    await update.message.reply_text(
-        status_text(),
+    await delete_command(update)
+    await send_persist(context, update.effective_chat.id, context.bot.send_message(
+        chat_id=update.effective_chat.id,
+        text=status_text(),
         reply_markup=status_keyboard()
-    )
+    ))
 
 
 async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -929,13 +958,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     print("\n>>> MANUAL STATE:", "ONLINE (AI OFF)" if user_is_online else "OFFLINE (AI ON)")
 
     await query.answer("Done ✅")
-    try:
-        await query.edit_message_text(
-            status_text(),
-            reply_markup=status_keyboard()
-        )
-    except Exception:
-        pass
+    await edit_panel(context, query, status_text(), status_keyboard())
 
 
 # ============================================================
@@ -984,10 +1007,7 @@ def detail_text(p):
         f"⚙️ {p['name']}  ({active})\n\n"
         f"URL: {p['url']}\n"
         f"Model: {', '.join(p['models'])}\n"
-        f"Key: {mask(p['key'])}\n"
-        f"Max tokens (chat): {p.get('max_tokens', 200)}\n"
-        f"Max tokens (task/code): {p.get('task_max_tokens', TASK_MAX_TOKENS)}\n"
-        f"Timeout: {p.get('timeout', 30)}s"
+        f"Key: {mask(p['key'])}"
     )
 
 
@@ -1001,9 +1021,6 @@ def detail_keyboard(p):
          InlineKeyboardButton("🔑 Key", callback_data=f"p_edit:{pid}:key")],
         [InlineKeyboardButton("🌐 URL", callback_data=f"p_edit:{pid}:url"),
          InlineKeyboardButton("📛 Name", callback_data=f"p_edit:{pid}:name")],
-        [InlineKeyboardButton("🔢 Max tokens", callback_data=f"p_edit:{pid}:max_tokens"),
-         InlineKeyboardButton("🧰 Task tokens", callback_data=f"p_edit:{pid}:task_max_tokens")],
-        [InlineKeyboardButton("⏱ Timeout", callback_data=f"p_edit:{pid}:timeout")],
         [InlineKeyboardButton("🧪 Test", callback_data=f"p_test:{pid}"),
          InlineKeyboardButton("🗑 Delete", callback_data=f"p_del:{pid}")],
         [InlineKeyboardButton("⬅️ Back", callback_data="p_menu")],
@@ -1016,9 +1033,6 @@ FIELD_PROMPTS = {
     "key": "Notun API key pathao. (Ami message ta delete kore dibo.)",
     "url": "Notun API URL pathao (full chat completions URL).",
     "name": "Notun naam pathao.",
-    "max_tokens": "Normal chat reply te max koto token? (number, 20 theke 4000)",
-    "task_max_tokens": "Script/code/task reply te max koto token? (number, 100 theke 16000)",
-    "timeout": "Timeout koto second? (number, 3 theke 120)",
 }
 
 
@@ -1089,8 +1103,7 @@ def image_detail_text(p):
         f"Type: {kind}\n"
         f"URL: {p['url']}\n"
         f"Model: {p['model']}\n"
-        f"Key: {mask(p['key'])}\n"
-        f"Size: {p.get('size') or '-'}  ({size_hint}; \"-\" = pathabe na)"
+        f"Key: {mask(p['key'])}"f"Size: {p.get('size') or '-'}  ({size_hint}; \"-\" = pathabe na)"
     )
 
 
@@ -1131,10 +1144,7 @@ async def image_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
     data = query.data or ""
 
     async def show(text, markup):
-        try:
-            await query.edit_message_text(text, reply_markup=markup)
-        except Exception:
-            pass
+        await edit_panel(context, query, text, markup)
 
     if data == "i_menu":
         context.user_data.pop("setup", None)
@@ -1178,9 +1188,9 @@ async def image_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer("Testing... (kichukkhon lagbe)")
         img, err = await asyncio.to_thread(generate_one, p, "a simple red circle on a white background")
         if img:
-            await query.message.reply_photo(photo=img, caption=f"✅ {p['name']} kaj korche")
+            await send_ephemeral(context, query.message.chat_id, query.message.reply_photo(photo=img, caption=f"✅ {p['name']} kaj korche"))
         else:
-            await query.message.reply_text(f"⚠️ {p['name']} test fail: {err}")
+            await send_ephemeral(context, query.message.chat_id, query.message.reply_text(f"⚠️ {p['name']} test fail: {err}"))
         return
 
     if data.startswith("i_edit:"):
@@ -1188,7 +1198,7 @@ async def image_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if img_find(pid) and field in IMG_FIELD_PROMPTS:
             context.user_data["setup"] = {"step": "edit", "kind": "image", "pid": pid, "field": field}
             await query.answer()
-            await query.message.reply_text(IMG_FIELD_PROMPTS[field] + "\n/cancel diye bondho korte paro.")
+            await send_ephemeral(context, query.message.chat_id, query.message.reply_text(IMG_FIELD_PROMPTS[field] + "\n/cancel diye bondho korte paro."))
         else:
             await query.answer()
         return
@@ -1198,14 +1208,14 @@ async def image_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer()
         if preset == "custom":
             context.user_data["setup"] = {"step": "name", "kind": "img_add", "preset": "custom", "data": {}}
-            await query.message.reply_text(
+            await send_ephemeral(context, query.message.chat_id, query.message.reply_text(
                 "Custom image API (OpenAI-style)\n\nProvider er ekta naam pathao.\n/cancel diye bondho korte paro."
-            )
+            ))
         else:
             context.user_data["setup"] = {"step": "key", "kind": "img_add", "preset": preset, "data": {}}
-            await query.message.reply_text(
+            await send_ephemeral(context, query.message.chat_id, query.message.reply_text(
                 f"{IMG_PRESETS[preset]['label']}\n\nTomar API key pathao. (Pathanor por ami message ta delete kore dibo.)\n/cancel diye bondho korte paro."
-            )
+            ))
         return
 
     await query.answer()
@@ -1236,7 +1246,10 @@ async def providers_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not user or user.id != MY_USER_ID or not update.message:
         return
     context.user_data.pop("setup", None)
-    await update.message.reply_text(providers_text(), reply_markup=providers_keyboard())
+    await delete_command(update)
+    await send_persist(context, update.effective_chat.id, context.bot.send_message(
+        chat_id=update.effective_chat.id, text=providers_text(), reply_markup=providers_keyboard()
+    ))
 
 
 async def settings_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1244,7 +1257,10 @@ async def settings_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not user or user.id != MY_USER_ID or not update.message:
         return
     context.user_data.pop("setup", None)
-    await update.message.reply_text(settings_text(), reply_markup=settings_keyboard())
+    await delete_command(update)
+    await send_persist(context, update.effective_chat.id, context.bot.send_message(
+        chat_id=update.effective_chat.id, text=settings_text(), reply_markup=settings_keyboard()
+    ))
 
 
 async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1252,7 +1268,10 @@ async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not user or user.id != MY_USER_ID or not update.message:
         return
     context.user_data.pop("setup", None)
-    await update.message.reply_text("Cancelled. /providers diye abar shuru korte paro.")
+    await delete_command(update)
+    await send_ephemeral(context, update.effective_chat.id, context.bot.send_message(
+        chat_id=update.effective_chat.id, text="Cancelled. /providers diye abar shuru korte paro."
+    ))
 
 
 async def provider_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1265,10 +1284,7 @@ async def provider_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
     data = query.data or ""
 
     async def show(text, markup):
-        try:
-            await query.edit_message_text(text, reply_markup=markup)
-        except Exception:
-            pass
+        await edit_panel(context, query, text, markup)
 
     if data == "p_back":
         context.user_data.pop("setup", None)
@@ -1317,9 +1333,9 @@ async def provider_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         await query.answer("Testing...")
         ok, info = await asyncio.to_thread(test_provider, p)
-        await query.message.reply_text(
+        await send_ephemeral(context, query.message.chat_id, query.message.reply_text(
             f"{'✅' if ok else '⚠️'} {p['name']}: {info}"
-        )
+        ))
         return
 
     if data.startswith("p_edit:"):
@@ -1327,7 +1343,7 @@ async def provider_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if find_provider(pid) and field in FIELD_PROMPTS:
             context.user_data["setup"] = {"step": "edit", "kind": "provider", "pid": pid, "field": field}
             await query.answer()
-            await query.message.reply_text(FIELD_PROMPTS[field] + "\n/cancel diye bondho korte paro.")
+            await send_ephemeral(context, query.message.chat_id, query.message.reply_text(FIELD_PROMPTS[field] + "\n/cancel diye bondho korte paro."))
         else:
             await query.answer()
         return
@@ -1337,14 +1353,14 @@ async def provider_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer()
         if preset == "custom":
             context.user_data["setup"] = {"step": "name", "preset": "custom", "data": {}}
-            await query.message.reply_text(
+            await send_ephemeral(context, query.message.chat_id, query.message.reply_text(
                 "Custom API (OpenAI-compatible)\n\nProvider er ekta naam pathao (jemon: MyAPI).\n/cancel diye bondho korte paro."
-            )
+            ))
         else:
             context.user_data["setup"] = {"step": "key", "preset": preset, "data": {}}
-            await query.message.reply_text(
+            await send_ephemeral(context, query.message.chat_id, query.message.reply_text(
                 f"{PRESETS[preset]['label']}\n\nTomar API key pathao. (Pathanor por ami message ta delete kore dibo.)\n/cancel diye bondho korte paro."
-            )
+            ))
         return
 
     await query.answer()
@@ -1362,7 +1378,7 @@ async def settings_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data == "s_menu":
         context.user_data.pop("setup", None)
         await query.answer()
-        await query.edit_message_text(settings_text(), reply_markup=settings_keyboard())
+        await edit_panel(context, query, settings_text(), settings_keyboard())
         return
 
     if data == "s_task":
@@ -1370,21 +1386,21 @@ async def settings_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
         cfg["task_mode"] = not get_task_mode()
         save_settings(cfg)
         await query.answer("Task mode " + ("ON ✅" if cfg["task_mode"] else "OFF"))
-        await query.edit_message_text(settings_text(), reply_markup=settings_keyboard())
+        await edit_panel(context, query, settings_text(), settings_keyboard())
         return
 
     if data == "s_show":
         await query.answer()
         prompt = get_system_prompt()
         for i in range(0, len(prompt), 3500):
-            await query.message.reply_text(prompt[i:i + 3500])
+            await send_ephemeral(context, query.message.chat_id, query.message.reply_text(prompt[i:i + 3500]))
         return
 
     if data == "s_reset":
         keep = {k: v for k, v in load_settings().items() if k in ("image_providers", "image_active")}
         save_settings(keep)
         await query.answer("Reset ✅")
-        await query.edit_message_text(settings_text(), reply_markup=settings_keyboard())
+        await edit_panel(context, query, settings_text(), settings_keyboard())
         return
 
     if data.startswith("s_edit:"):
@@ -1395,7 +1411,7 @@ async def settings_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "intro": "Notun intro message pathao.",
             "system_prompt": "Notun system prompt (AI er niyom/style) pathao.",
         }
-        await query.message.reply_text(labels.get(field, "Notun value pathao.") + "\n/cancel diye bondho korte paro.")
+        await send_ephemeral(context, query.message.chat_id, query.message.reply_text(labels.get(field, "Notun value pathao.") + "\n/cancel diye bondho korte paro."))
         return
 
     await query.answer()
@@ -1426,29 +1442,29 @@ async def setup_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if step == "name":
             d["name"] = text[:30]
             st["step"] = "url"
-            await update.message.reply_text(
+            await send_ephemeral(context, update.effective_chat.id, update.message.reply_text(
                 "Image API er full URL pathao.\nJemon: https://api.example.com/v1/images/generations"
-            )
+            ))
             return
 
         if step == "url":
             if not text.startswith("http"):
-                await update.message.reply_text("URL http:// ba https:// diye shuru hote hobe. Abar pathao.")
+                await send_ephemeral(context, update.effective_chat.id, update.message.reply_text("URL http:// ba https:// diye shuru hote hobe. Abar pathao."))
                 return
             d["url"] = text
             st["step"] = "key"
-            await update.message.reply_text("Ekhon API key pathao. (Ami delete kore dibo.)")
+            await send_ephemeral(context, update.effective_chat.id, update.message.reply_text("Ekhon API key pathao. (Ami delete kore dibo.)"))
             return
 
         if step == "key":
             d["key"] = text
             st["step"] = "model"
             if preset == "custom":
-                await update.message.reply_text("Image model er naam pathao.")
+                await send_ephemeral(context, update.effective_chat.id, update.message.reply_text("Image model er naam pathao."))
             else:
-                await update.message.reply_text(
+                await send_ephemeral(context, update.effective_chat.id, update.message.reply_text(
                     f"Model er naam pathao, ba default er jonno default likho.\nDefault: {IMG_PRESETS[preset]['model']}"
-                )
+                ))
             return
 
         if step == "model":
@@ -1457,7 +1473,7 @@ async def setup_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             else:
                 model = text.strip()
             if not model:
-                await update.message.reply_text("Model naam dao.")
+                await send_ephemeral(context, update.effective_chat.id, update.message.reply_text("Model naam dao."))
                 return
 
             base = IMG_PRESETS.get(preset, {})
@@ -1472,11 +1488,11 @@ async def setup_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             }
             context.user_data.pop("setup", None)
             img_save(img_list() + [provider], provider["id"])
-            await update.message.reply_text(
+            await send_persist(context, update.effective_chat.id, update.message.reply_text(
                 "✅ Add hoyeche ar active kora hoyeche. 🧪 Test chepe dekho kaj korche kina.\n\n"
                 + image_detail_text(provider),
                 reply_markup=image_detail_keyboard(provider)
-            )
+            ))
             return
 
     # ----- editing an existing provider field or a bot setting -----
@@ -1487,10 +1503,10 @@ async def setup_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             field = st["field"]
             p = img_find(st["pid"])
             if not p:
-                await update.message.reply_text("Provider khuje pawa jayni.")
+                await send_ephemeral(context, update.effective_chat.id, update.message.reply_text("Provider khuje pawa jayni."))
                 return
             if field == "url" and not text.startswith("http"):
-                await update.message.reply_text("URL http:// ba https:// diye shuru hote hobe.")
+                await send_ephemeral(context, update.effective_chat.id, update.message.reply_text("URL http:// ba https:// diye shuru hote hobe."))
                 context.user_data["setup"] = st
                 return
             providers = img_list()
@@ -1499,43 +1515,33 @@ async def setup_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     q[field] = text[:30] if field == "name" else text
                     p = q
             img_save(providers, img_active_id())
-            await update.message.reply_text(
+            await send_persist(context, update.effective_chat.id, update.message.reply_text(
                 "✅ Updated.\n\n" + image_detail_text(p), reply_markup=image_detail_keyboard(p)
-            )
+            ))
             return
 
         if st["kind"] == "setting":
             cfg = load_settings()
             cfg[st["field"]] = text
             save_settings(cfg)
-            await update.message.reply_text("✅ Saved.", reply_markup=settings_keyboard())
+            await send_persist(context, update.effective_chat.id, update.message.reply_text("✅ Saved.", reply_markup=settings_keyboard()))
             return
 
         p = find_provider(st["pid"])
         field = st["field"]
         if not p:
-            await update.message.reply_text("Provider khuje pawa jayni.")
+            await send_ephemeral(context, update.effective_chat.id, update.message.reply_text("Provider khuje pawa jayni."))
             return
 
         if field == "models":
             value = [m.strip() for m in text.split(",") if m.strip()]
             if not value:
-                await update.message.reply_text("Model naam dao. Abar chesta koro.")
-                context.user_data["setup"] = st
-                return
-        elif field in ("max_tokens", "task_max_tokens", "timeout"):
-            lo, hi = {"max_tokens": (20, 4000), "task_max_tokens": (100, 16000)}.get(field, (3, 120))
-            try:
-                value = int(text)
-                if not lo <= value <= hi:
-                    raise ValueError
-            except ValueError:
-                await update.message.reply_text(f"{lo} theke {hi} er moddhe number dao.")
+                await send_ephemeral(context, update.effective_chat.id, update.message.reply_text("Model naam dao. Abar chesta koro."))
                 context.user_data["setup"] = st
                 return
         elif field == "url":
             if not text.startswith("http"):
-                await update.message.reply_text("URL http:// ba https:// diye shuru hote hobe.")
+                await send_ephemeral(context, update.effective_chat.id, update.message.reply_text("URL http:// ba https:// diye shuru hote hobe."))
                 context.user_data["setup"] = st
                 return
             value = text
@@ -1544,9 +1550,9 @@ async def setup_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         p[field] = value
         save_providers()
-        await update.message.reply_text(
+        await send_persist(context, update.effective_chat.id, update.message.reply_text(
             "✅ Updated.\n\n" + detail_text(p), reply_markup=detail_keyboard(p)
-        )
+        ))
         return
 
     d = st["data"]
@@ -1555,18 +1561,18 @@ async def setup_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if step == "name":
         d["name"] = text[:30]
         st["step"] = "url"
-        await update.message.reply_text(
+        await send_ephemeral(context, update.effective_chat.id, update.message.reply_text(
             "API URL pathao (full chat completions URL).\nJemon: https://api.example.com/v1/chat/completions"
-        )
+        ))
         return
 
     if step == "url":
         if not text.startswith("http"):
-            await update.message.reply_text("URL ta http:// ba https:// diye shuru hote hobe. Abar pathao.")
+            await send_ephemeral(context, update.effective_chat.id, update.message.reply_text("URL ta http:// ba https:// diye shuru hote hobe. Abar pathao."))
             return
         d["url"] = text
         st["step"] = "key"
-        await update.message.reply_text("Ekhon API key pathao. (Ami delete kore dibo.)")
+        await send_ephemeral(context, update.effective_chat.id, update.message.reply_text("Ekhon API key pathao. (Ami delete kore dibo.)"))
         return
 
     if step == "key":
@@ -1577,7 +1583,7 @@ async def setup_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             hint = (f"Model er naam pathao, ba default use korte `default` likho.\n"
                     f"Default: {PRESETS[preset]['model']}")
-        await update.message.reply_text(hint.replace("`", ""))
+        await send_ephemeral(context, update.effective_chat.id, update.message.reply_text(hint.replace("`", "")))
         return
 
     if step == "model":
@@ -1586,7 +1592,7 @@ async def setup_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             models = [m.strip() for m in text.split(",") if m.strip()]
         if not models:
-            await update.message.reply_text("Model naam dao.")
+            await send_ephemeral(context, update.effective_chat.id, update.message.reply_text("Model naam dao."))
             return
 
         provider = {
@@ -1595,12 +1601,10 @@ async def setup_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "key": d["key"],
             "url": d.get("url") or PRESETS[preset]["url"],
             "models": models,
-            "max_tokens": 200,
-            "timeout": 30,
         }
         context.user_data.pop("setup", None)
 
-        await update.message.reply_text("Testing... ⏳")
+        await send_ephemeral(context, update.effective_chat.id, update.message.reply_text("Testing... ⏳"))
         ok, info = await asyncio.to_thread(test_provider, provider)
 
         API_PROVIDERS.append(provider)
@@ -1612,7 +1616,7 @@ async def setup_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             msg = (f"⚠️ {provider['name']} add hoyeche kintu test fail: {info}\n"
                    f"Key/model/URL thik ache kina dekho. Dorkar hole delete kore abar add koro.")
-        await update.message.reply_text(msg, reply_markup=providers_keyboard())
+        await send_persist(context, update.effective_chat.id, update.message.reply_text(msg, reply_markup=providers_keyboard()))
         return
 
 
@@ -1750,6 +1754,29 @@ async def send_business_reply(
             business_connection_id=business_connection_id
         )
         await asyncio.sleep(0.12)
+
+
+async def ask_with_typing(context, chat_id, business_connection_id, user_id, text):
+    """Keeps the "typing..." indicator showing (Telegram clears it after ~5s)
+    until the AI reply is ready, since there is no longer a request timeout."""
+
+    async def _typing_loop():
+        while True:
+            try:
+                await context.bot.send_chat_action(
+                    chat_id=chat_id,
+                    action="typing",
+                    business_connection_id=business_connection_id
+                )
+            except Exception:
+                pass
+            await asyncio.sleep(4)
+
+    typing_task = asyncio.create_task(_typing_loop())
+    try:
+        return await asyncio.to_thread(ask_xkiro, user_id, text)
+    finally:
+        typing_task.cancel()
 
 
 # ============================================================
@@ -2013,11 +2040,7 @@ async def handle_business_message(
                 print("SEND ERROR:", str(e))
             return
 
-        reply = await asyncio.to_thread(
-            ask_xkiro,
-            sender_id,
-            user_text
-        )
+        reply = await ask_with_typing(context, chat_id, business_connection_id, sender_id, user_text)
 
         if not offline_intro_sent:
             intro = get_intro()
@@ -2098,20 +2121,7 @@ If the meaning is unclear, give a friendly reaction.
         )
 
 
-        try:
-            await context.bot.send_chat_action(
-                chat_id=chat_id,
-                action="typing",
-                business_connection_id=business_connection_id
-            )
-        except Exception:
-            pass
-
-        reply = await asyncio.to_thread(
-            ask_xkiro,
-            sender_id,
-            sticker_prompt
-        )
+        reply = await ask_with_typing(context, chat_id, business_connection_id, sender_id, sticker_prompt)
 
 
         print(
