@@ -83,6 +83,152 @@ PRESETS = {
     },
 }
 
+# ---------- URL helpers: a base URL is enough ----------
+# You can give  https://api.example.com/v1  (base)  or the full endpoint;
+# the bot completes it. Custom endpoints such as .../v1/chat are left alone.
+_BASE_SEGMENT_RX = re.compile(r"^(?:v\d+(?:alpha|beta)?|openai|api)$", re.I)
+
+
+def _split_url(url):
+    m = re.match(r"^(https?://[^/]+)(/.*)?$", url or "")
+    return (m.group(1), m.group(2) or "") if m else ((url or ""), "")
+
+
+def normalize_chat_url(url):
+    """https://api.example.com/v1 -> https://api.example.com/v1/chat/completions"""
+    u = (url or "").strip().rstrip("/")
+    host, path = _split_url(u)
+    if not host.startswith("http"):
+        return u
+    if re.search(r"/(?:chat/)?completions$", path):
+        return u
+    if not path:                                    # just a host name
+        return f"{host}/v1/chat/completions"
+    if _BASE_SEGMENT_RX.match(path.rsplit("/", 1)[-1]):
+        return f"{u}/chat/completions"
+    return u
+
+
+def normalize_image_url(url, kind="openai"):
+    """https://api.example.com/v1 -> https://api.example.com/v1/images/generations"""
+    u = (url or "").strip().rstrip("/")
+    if kind in ("gemini", "cloudflare"):
+        return u
+    host, path = _split_url(u)
+    if not host.startswith("http"):
+        return u
+    if path.endswith("/images/generations"):
+        return u
+    if path.endswith("/images/edits"):
+        return u[:-len("edits")] + "generations"
+    if path.endswith("/images"):
+        return u + "/generations"
+    if not path:
+        return f"{host}/v1/images/generations"
+    if _BASE_SEGMENT_RX.match(path.rsplit("/", 1)[-1]):
+        return f"{u}/images/generations"
+    return u
+
+
+def api_base_from_url(url):
+    """The part before /chat/completions, /images/generations ... (for /models)."""
+    u = (url or "").strip().rstrip("/")
+    for suffix in ("/chat/completions", "/images/generations", "/images/edits", "/completions", "/chat"):
+        if u.endswith(suffix):
+            return u[:-len(suffix)]
+    return u
+
+
+# ---------- list the models a provider offers ----------
+_NONCHAT_RX = re.compile(
+    r"embed|whisper|tts|speech|moderation|rerank|dall-?e|image|imagen|flux|stable-?diffusion|"
+    r"sdxl|midjourney|video|sora|veo|audio|transcri", re.I)
+_IMAGE_RX = re.compile(
+    r"image|dall-?e|imagen|flux|stable-?diffusion|sdxl|sd3|midjourney|recraft|ideogram|"
+    r"seedream|kolors|nano-?banana|grok-imagine", re.I)
+
+
+def fetch_models(base_url, key, gemini_native=False):
+    """GET {base}/models -> (sorted list of model ids, error or None)."""
+    try:
+        url = f"{(base_url or '').rstrip('/')}/models"
+        if gemini_native:
+            r = http_session.get(url + "?pageSize=200", headers={"x-goog-api-key": key}, timeout=25)
+        else:
+            r = http_session.get(url, headers={"Authorization": f"Bearer {key}"}, timeout=25)
+        if r.status_code != 200:
+            return [], _api_error(r)
+        data = r.json()
+    except Exception as e:
+        return [], f"{type(e).__name__}: {str(e)[:120]}"
+    items = data.get("data") if isinstance(data, dict) else data
+    if items is None and isinstance(data, dict):
+        items = data.get("models")
+    ids = []
+    for it in items or []:
+        if isinstance(it, str):
+            mid = it
+        elif isinstance(it, dict):
+            mid = str(it.get("id") or it.get("name") or it.get("model") or "")
+        else:
+            continue
+        mid = mid[len("models/"):] if mid.startswith("models/") else mid
+        if mid and mid not in ids:
+            ids.append(mid)
+    return sorted(ids, key=str.lower), None
+
+
+def filter_models(ids, kind):
+    """kind: "chat" (hide embeddings / image / audio models) or "image"."""
+    rx = _IMAGE_RX
+    out = [m for m in ids if (rx.search(m) if kind == "image" else not _NONCHAT_RX.search(m))]
+    return out or ids          # never hide everything
+
+
+MODELS_PER_PAGE = 8
+
+
+def _selected_models(ml):
+    if ml["scope"] == "p":
+        p = find_provider(ml["pid"])
+        return set((p or {}).get(ml["kind"]) or [])
+    p = img_find(ml["pid"])
+    if not p:
+        return set()
+    return {edit_model_for(p)} if ml["kind"] == "edit_model" else {p.get("model")}
+
+
+def models_picker_text(ml):
+    pages = max(1, -(-len(ml["models"]) // MODELS_PER_PAGE))
+    what = {
+        "models": "chat model", "vision_models": "vision (chobi dekhar) model",
+        "model": "chobi banano model", "edit_model": "chobi EDIT model",
+    }[ml["kind"]]
+    multi = ml["kind"] in ("models", "vision_models")
+    hint = ("Tap kore chalu/bondho koro (✅ = chalu). Ekta fail korle porerta try hobe."
+            if multi else "Tap korle oita-i set hobe.")
+    return f"📥 {ml['name']}: {len(ml['models'])} ta {what} pawa gelo\n\n{hint}\nPage {ml['page'] + 1}/{pages}"
+
+
+def models_picker_keyboard(ml):
+    scope, models, page = ml["scope"], ml["models"], ml["page"]
+    selected = _selected_models(ml)
+    pages = max(1, -(-len(models) // MODELS_PER_PAGE))
+    rows = []
+    for i in range(page * MODELS_PER_PAGE, min((page + 1) * MODELS_PER_PAGE, len(models))):
+        m = models[i]
+        rows.append([InlineKeyboardButton(f"{'✅ ' if m in selected else ''}{m}"[:60], callback_data=f"{scope}_pick:{i}")])
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton("◀️ Prev", callback_data=f"{scope}_page:{page - 1}"))
+    if page + 1 < pages:
+        nav.append(InlineKeyboardButton("Next ▶️", callback_data=f"{scope}_page:{page + 1}"))
+    if nav:
+        rows.append(nav)
+    rows.append(nav_row(f"{scope}_open:{ml['pid']}"))
+    return InlineKeyboardMarkup(rows)
+
+
 CF_ACCOUNT_ID_RE = re.compile(r"[0-9a-fA-F]{32}")
 
 
@@ -2520,6 +2666,7 @@ def detail_keyboard(p):
     rows += [
         [InlineKeyboardButton("🧠 Model", callback_data=f"p_edit:{pid}:models"),
          InlineKeyboardButton("🔑 Key", callback_data=f"p_edit:{pid}:key")],
+        [InlineKeyboardButton("📥 Fetch models (provider ki ki model dey)", callback_data=f"p_fetch:{pid}:models")],
         [InlineKeyboardButton("🌐 URL", callback_data=f"p_edit:{pid}:url"),
          InlineKeyboardButton("📛 Name", callback_data=f"p_edit:{pid}:name")],
         [InlineKeyboardButton("⏱ Timeout", callback_data=f"p_edit:{pid}:timeout")],
@@ -2534,7 +2681,8 @@ def detail_keyboard(p):
         [InlineKeyboardButton(
             f"👁 Vision: {'ON' if p.get('vision', True) else 'OFF'}",
             callback_data=f"p_vision:{pid}"
-        ), InlineKeyboardButton("✏️", callback_data=f"p_edit:{pid}:vision_models")],
+        ), InlineKeyboardButton("✏️", callback_data=f"p_edit:{pid}:vision_models"),
+           InlineKeyboardButton("📥", callback_data=f"p_fetch:{pid}:vision_models")],
         [InlineKeyboardButton("🧪 Test", callback_data=f"p_test:{pid}"),
          InlineKeyboardButton("🗑 Delete", callback_data=f"p_del:{pid}")],
         [InlineKeyboardButton("📋 Logs", callback_data=f"p_logs:{pid}")],
@@ -2546,7 +2694,7 @@ def detail_keyboard(p):
 FIELD_PROMPTS = {
     "models": "Notun model er naam pathao (ekadhik hole comma diye alada koro).",
     "key": "Notun API key pathao. (Ami message ta delete kore dibo.)",
-    "url": "Notun API URL pathao (full chat completions URL).",
+    "url": "Notun API URL pathao (base URL jemon https://api.example.com/v1, ba full URL - duto-i cholbe).",
     "name": "Notun naam pathao.",
     "vision_models": "Chobi dekhar jonno model (jemon gpt-4o). Ekadhik hole comma diye. Normal model e-i chalate chaile - likho.",
     "timeout": "Timeout koto second hobe? (number, 5 theke 60). Kom mane fast fallback, beshi mane slow provider o chance pabe.",
@@ -2671,6 +2819,8 @@ def image_detail_keyboard(p):
          InlineKeyboardButton("📛 Name", callback_data=f"i_edit:{pid}:name")],
         [InlineKeyboardButton("📐 Size", callback_data=f"i_edit:{pid}:size"),
          InlineKeyboardButton("✏️ Edit model", callback_data=f"i_edit:{pid}:edit_model")],
+        [InlineKeyboardButton("📥 Fetch models", callback_data=f"i_fetch:{pid}:model"),
+         InlineKeyboardButton("📥 Edit models", callback_data=f"i_fetch:{pid}:edit_model")],
         [InlineKeyboardButton("🧪 Test", callback_data=f"i_test:{pid}"),
          InlineKeyboardButton("🗑 Delete", callback_data=f"i_del:{pid}")],
         nav_row("i_menu"),
@@ -2681,7 +2831,7 @@ def image_detail_keyboard(p):
 IMG_FIELD_PROMPTS = {
     "model": "Notun image model er naam pathao.",
     "key": "Notun API key pathao. (Ami message ta delete kore dibo.)",
-    "url": "Notun URL pathao.",
+    "url": "Notun URL pathao (base URL jemon https://api.example.com/v1, ba full URL - duto-i cholbe).",
     "name": "Notun naam pathao.",
     "edit_model": "Chobi EDIT er jonno model er naam pathao (CometAPI te jemon gpt-image-2). Default e ferate - likho.",
     "size": "Size pathao (OpenAI: 1024x1024 | Gemini: 16:9 ba 1:1 | Cloudflare: - ba 1024x1024). Pathabe na chaile - likho.",
@@ -2749,6 +2899,58 @@ async def image_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await send_ephemeral(context, query.message.chat_id, query.message.reply_text(
                 f"⚠️ {p['name']} test fail: {err}", reply_markup=back_markup(f"i_open:{p['id']}")
             ))
+        return
+
+    if data.startswith("i_fetch:"):
+        _, pid, kind = data.split(":", 2)
+        p = img_find(pid)
+        if not p or kind not in ("model", "edit_model"):
+            await query.answer()
+            return
+        if not p.get("key"):
+            await query.answer("Age API key dao", show_alert=True)
+            return
+        await query.answer("Model list anchi...")
+        ids, err = await asyncio.to_thread(
+            fetch_models, api_base_from_url(p["url"]), p["key"], p.get("type") == "gemini"
+        )
+        ids = filter_models(ids, "image")
+        if err or not ids:
+            await send_ephemeral(context, query.message.chat_id, query.message.reply_text(
+                f"⚠️ {p['name']} theke model list ana gelo na: {err or 'list khali'}\n\n"
+                "Ei provider /models support na-o korte pare - ✏️ diye nijei likhe dao.",
+                reply_markup=back_markup(f"i_open:{pid}")
+            ))
+            return
+        ml = {"scope": "i", "pid": pid, "kind": kind, "name": p["name"], "models": ids, "page": 0}
+        context.user_data["mlist"] = ml
+        await show(models_picker_text(ml), models_picker_keyboard(ml))
+        return
+
+    if data.startswith("i_page:") or data.startswith("i_pick:"):
+        ml = context.user_data.get("mlist")
+        p = img_find(ml["pid"]) if ml and ml.get("scope") == "i" else None
+        if not p:
+            await query.answer("List purono hoye geche - abar 📥 chapo", show_alert=True)
+            return
+        num = int(data.split(":", 1)[1])
+        if data.startswith("i_page:"):
+            ml["page"] = max(0, num)
+            await query.answer()
+            await show(models_picker_text(ml), models_picker_keyboard(ml))
+            return
+        if not 0 <= num < len(ml["models"]):
+            await query.answer()
+            return
+        m = ml["models"][num]
+        providers = img_list()
+        for q in providers:
+            if q["id"] == p["id"]:
+                q[ml["kind"]] = m
+                p = q
+        img_save(providers, img_active_id())
+        await query.answer(f"✅ {m} set hoyeche", show_alert=True)
+        await show(image_detail_text(p), image_detail_keyboard(p))
         return
 
     if data.startswith("i_edit:"):
@@ -2945,6 +3147,60 @@ async def provider_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "Vision ON ✅ - customer chobi pathale ei provider chobi dekhbe" if p["vision"]
             else "Vision OFF - ei provider chobi dekhbe na", show_alert=True)
         await show(detail_text(p), detail_keyboard(p))
+        return
+
+    if data.startswith("p_fetch:"):
+        _, pid, kind = data.split(":", 2)
+        p = find_provider(pid)
+        if not p or kind not in ("models", "vision_models"):
+            await query.answer()
+            return
+        if not p.get("key"):
+            await query.answer("Age API key dao", show_alert=True)
+            return
+        await query.answer("Model list anchi...")
+        ids, err = await asyncio.to_thread(fetch_models, api_base_from_url(p["url"]), p["key"])
+        ids = filter_models(ids, "chat")
+        if err or not ids:
+            await send_ephemeral(context, query.message.chat_id, query.message.reply_text(
+                f"⚠️ {p['name']} theke model list ana gelo na: {err or 'list khali'}\n\n"
+                "Ei provider /models support na-o korte pare - 🧠 Model diye nijei likhe dao.",
+                reply_markup=back_markup(f"p_open:{pid}")
+            ))
+            return
+        ml = {"scope": "p", "pid": pid, "kind": kind, "name": p["name"], "models": ids, "page": 0}
+        context.user_data["mlist"] = ml
+        await show(models_picker_text(ml), models_picker_keyboard(ml))
+        return
+
+    if data.startswith("p_page:") or data.startswith("p_pick:"):
+        ml = context.user_data.get("mlist")
+        p = find_provider(ml["pid"]) if ml and ml.get("scope") == "p" else None
+        if not p:
+            await query.answer("List purono hoye geche - abar 📥 chapo", show_alert=True)
+            return
+        num = int(data.split(":", 1)[1])
+        if data.startswith("p_page:"):
+            ml["page"] = max(0, num)
+            await query.answer()
+        else:
+            if not 0 <= num < len(ml["models"]):
+                await query.answer()
+                return
+            m = ml["models"][num]
+            chosen = list(p.get(ml["kind"]) or [])
+            if m in chosen:
+                if ml["kind"] == "models" and len(chosen) == 1:
+                    await query.answer("Kom pokkhe ekta model thakte hobe", show_alert=True)
+                    return
+                chosen.remove(m)
+                await query.answer(f"❌ {m} bad dilam")
+            else:
+                chosen.append(m)
+                await query.answer(f"✅ {m} add holo")
+            p[ml["kind"]] = chosen
+            save_providers()
+        await show(models_picker_text(ml), models_picker_keyboard(ml))
         return
 
     if data.startswith("p_logs:"):
@@ -3281,7 +3537,7 @@ async def setup_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             d["name"] = text[:30]
             st["step"] = "url"
             await send_ephemeral(context, update.effective_chat.id, update.message.reply_text(
-                "Image API er full URL pathao.\nJemon: https://api.example.com/v1/images/generations",
+                "Image API er URL pathao.\nBase URL (jemon https://api.example.com/v1) ba full URL (.../images/generations) - duto-i cholbe.",
                 reply_markup=back_markup("i_menu")
             ))
             return
@@ -3292,10 +3548,10 @@ async def setup_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     "URL http:// ba https:// diye shuru hote hobe. Abar pathao.", reply_markup=back_markup("i_menu")
                 ))
                 return
-            d["url"] = text
+            d["url"] = normalize_image_url(text, "openai")
             st["step"] = "key"
             await send_ephemeral(context, update.effective_chat.id, update.message.reply_text(
-                "Ekhon API key pathao. (Ami delete kore dibo.)", reply_markup=back_markup("i_menu")
+                f"✅ URL: {d['url']}\n\nEkhon API key pathao. (Ami delete kore dibo.)", reply_markup=back_markup("i_menu")
             ))
             return
 
@@ -3361,6 +3617,8 @@ async def setup_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 ))
                 context.user_data["setup"] = st
                 return
+            if field == "url":
+                text = normalize_image_url(text, p.get("type", "openai"))
             providers = img_list()
             for q in providers:
                 if q["id"] == p["id"]:
@@ -3464,7 +3722,7 @@ async def setup_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 ))
                 context.user_data["setup"] = st
                 return
-            value = text
+            value = normalize_chat_url(text)
         else:
             value = text[:30] if field == "name" else text
 
@@ -3497,7 +3755,7 @@ async def setup_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         d["name"] = text[:30]
         st["step"] = "url"
         await send_ephemeral(context, update.effective_chat.id, update.message.reply_text(
-            "API URL pathao (full chat completions URL).\nJemon: https://api.example.com/v1/chat/completions",
+            "API URL pathao.\nBase URL (jemon https://api.example.com/v1) ba full URL (.../chat/completions) - duto-i cholbe, ami nijei thik kore nebo.",
             reply_markup=back_markup("p_menu")
         ))
         return
@@ -3508,10 +3766,10 @@ async def setup_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "URL ta http:// ba https:// diye shuru hote hobe. Abar pathao.", reply_markup=back_markup("p_menu")
             ))
             return
-        d["url"] = text
+        d["url"] = normalize_chat_url(text)
         st["step"] = "key"
         await send_ephemeral(context, update.effective_chat.id, update.message.reply_text(
-            "Ekhon API key pathao. (Ami delete kore dibo.)", reply_markup=back_markup("p_menu")
+            f"✅ URL: {d['url']}\n\nEkhon API key pathao. (Ami delete kore dibo.)", reply_markup=back_markup("p_menu")
         ))
         return
 
