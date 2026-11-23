@@ -43,7 +43,7 @@ from telegram.ext import (
 # CONFIG
 # ============================================================
 
-BOT_TOKEN = "8890241376:AAG4JCryoHuuaGBKg3b0BJd9Ntfb8vxq9RM"  # test only
+BOT_TOKEN = os.environ.get("BOT_TOKEN") or "8890241376:AAG4JCryoHuuaGBKg3b0BJd9Ntfb8vxq9RM"  # test only - revoke in @BotFather and use the BOT_TOKEN env var
 # MAIN ACCOUNT
 MY_USER_ID = 6112143500
 
@@ -81,6 +81,19 @@ PRESETS = {
         "url": "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1/chat/completions",
         "model": "@cf/meta/llama-3.1-8b-instruct",
     },
+    "anthropic": {
+        "label": "Claude (Anthropic)",
+        "url": "https://api.anthropic.com/v1/messages",
+        "model": "claude-sonnet-5-5",
+        "type": "anthropic",
+    },
+    # any Anthropic-compatible gateway (asks for name + URL + key + model)
+    "anthropic_custom": {
+        "label": "Anthropic-compatible API",
+        "url": "",
+        "model": "",
+        "type": "anthropic",
+    },
 }
 
 # ---------- URL helpers: a base URL is enough ----------
@@ -94,12 +107,21 @@ def _split_url(url):
     return (m.group(1), m.group(2) or "") if m else ((url or ""), "")
 
 
-def normalize_chat_url(url):
-    """https://api.example.com/v1 -> https://api.example.com/v1/chat/completions"""
+def normalize_chat_url(url, api_type="openai"):
+    """https://api.example.com/v1 -> https://api.example.com/v1/chat/completions
+    (Anthropic type: .../v1/messages)"""
     u = (url or "").strip().rstrip("/")
     host, path = _split_url(u)
     if not host.startswith("http"):
         return u
+    if api_type == "anthropic":
+        if path.endswith("/messages"):
+            return u
+        if not path:
+            return f"{host}/v1/messages"
+        if re.search(r"/v\d+$", path):
+            return f"{u}/messages"
+        return f"{u}/v1/messages"
     if re.search(r"/(?:chat/)?completions$", path):
         return u
     if not path:                                    # just a host name
@@ -133,7 +155,7 @@ def normalize_image_url(url, kind="openai"):
 def api_base_from_url(url):
     """The part before /chat/completions, /images/generations ... (for /models)."""
     u = (url or "").strip().rstrip("/")
-    for suffix in ("/chat/completions", "/images/generations", "/images/edits", "/completions", "/chat"):
+    for suffix in ("/chat/completions", "/images/generations", "/images/edits", "/completions", "/messages", "/chat"):
         if u.endswith(suffix):
             return u[:-len(suffix)]
     return u
@@ -148,12 +170,16 @@ _IMAGE_RX = re.compile(
     r"seedream|kolors|nano-?banana|grok-imagine", re.I)
 
 
-def fetch_models(base_url, key, gemini_native=False):
+def fetch_models(base_url, key, gemini_native=False, api_type="openai"):
     """GET {base}/models -> (sorted list of model ids, error or None)."""
     try:
         url = f"{(base_url or '').rstrip('/')}/models"
         if gemini_native:
             r = http_session.get(url + "?pageSize=200", headers={"x-goog-api-key": key}, timeout=25)
+        elif api_type == "anthropic":
+            r = http_session.get(url + "?limit=1000", headers={"x-api-key": key, "anthropic-version": ANTHROPIC_VERSION}, timeout=25)
+            if r.status_code == 401:               # gateways that want Bearer
+                r = http_session.get(url + "?limit=1000", headers={"Authorization": f"Bearer {key}", "anthropic-version": ANTHROPIC_VERSION}, timeout=25)
         else:
             r = http_session.get(url, headers={"Authorization": f"Bearer {key}"}, timeout=25)
         if r.status_code != 200:
@@ -189,6 +215,10 @@ MODELS_PER_PAGE = 8
 
 
 def _selected_models(ml):
+    if ml.get("adding"):
+        return set(ml.get("picked") or [])
+    if ml["scope"] == "s":
+        return {load_settings().get("task_model")}
     if ml["scope"] == "p":
         p = find_provider(ml["pid"])
         return set((p or {}).get(ml["kind"]) or [])
@@ -203,6 +233,7 @@ def models_picker_text(ml):
     what = {
         "models": "chat model", "vision_models": "vision (chobi dekhar) model",
         "model": "chobi banano model", "edit_model": "chobi EDIT model",
+        "task_model": "Task model",
     }[ml["kind"]]
     multi = ml["kind"] in ("models", "vision_models")
     hint = ("Tap kore chalu/bondho koro (✅ = chalu). Ekta fail korle porerta try hobe."
@@ -225,7 +256,13 @@ def models_picker_keyboard(ml):
         nav.append(InlineKeyboardButton("Next ▶️", callback_data=f"{scope}_page:{page + 1}"))
     if nav:
         rows.append(nav)
-    rows.append(nav_row(f"{scope}_open:{ml['pid']}"))
+    if ml.get("adding"):
+        rows.append([InlineKeyboardButton(f"✅ Done - {len(ml.get('picked') or [])} model niye add koro", callback_data="p_adddone")])
+        rows.append(nav_row("p_menu"))
+    elif scope == "s":
+        rows.append(nav_row("s_tai"))
+    else:
+        rows.append(nav_row(f"{scope}_open:{ml['pid']}"))
     return InlineKeyboardMarkup(rows)
 
 
@@ -494,7 +531,9 @@ def enrich_plain_result(result):
                 reasoning = json.dumps(reasoning, ensure_ascii=False)[:2000]
             for tc in msg.get("tool_calls") or []:
                 fn = tc.get("function") or {}
-                tool_calls.append({"name": fn.get("name", ""), "arguments": fn.get("arguments", "")})
+                tool_calls.append({"id": tc.get("id", ""), "name": fn.get("name", ""), "arguments": fn.get("arguments", "")})
+            if msg.get("tool_calls"):
+                result["_raw_tool_calls"] = msg["tool_calls"]
         result["_extras"] = extras
         if reasoning:
             result["_reasoning"] = reasoning
@@ -547,7 +586,9 @@ def parse_sse_chat_response(raw_text):
 
             for tc in delta.get("tool_calls") or []:
                 idx = tc.get("index", 0)
-                slot = tool_calls.setdefault(idx, {"name": "", "arguments": ""})
+                slot = tool_calls.setdefault(idx, {"id": "", "name": "", "arguments": ""})
+                if tc.get("id"):
+                    slot["id"] = tc["id"]
                 fn = tc.get("function") or {}
                 if fn.get("name"):
                     slot["name"] = fn["name"]
@@ -572,6 +613,498 @@ def parse_chat_response(response):
         return enrich_plain_result(response.json())
     except (json.JSONDecodeError, ValueError):
         return parse_sse_chat_response(response.text)
+
+
+# ============================================================
+# MULTI-API ENGINE
+#  - OpenAI-compatible AND Anthropic-compatible (/v1/messages) providers
+#  - Web search + thinking on EVERY provider:
+#      web search : native params -> bot-side tool loop -> results injected in prompt
+#      thinking   : native params -> <think> prompt (works on any model)
+#    If a provider rejects a native param (HTTP 400/404/422) the bot drops to the
+#    next level by itself, so the feature keeps working instead of failing.
+# ============================================================
+
+ANTHROPIC_VERSION = "2023-06-01"
+CLIENT_WS = "_client"       # web_search_params marker: bot runs the search itself
+PROMPT_TH = "_prompt"       # thinking_params marker: <think> prompt, no native API
+SEARCH_MAX_ROUNDS = 3
+PARAM_REJECTED = {400, 404, 405, 415, 422}
+RETRY_STATUS = {408, 429, 500, 502, 503, 504}
+
+CUSTOM_PRESETS = ("custom", "anthropic_custom")
+
+
+def preset_type(preset):
+    return (PRESETS.get(preset) or {}).get("type", "openai")
+
+
+def provider_type(p):
+    """"openai" or "anthropic". Saved type wins; otherwise guessed from the URL."""
+    t = str(p.get("type") or "").lower()
+    if t in ("openai", "anthropic"):
+        return t
+    u = (p.get("url") or "").lower().rstrip("/")
+    if "anthropic.com" in u or u.endswith("/messages"):
+        return "anthropic"
+    return "openai"
+
+
+def default_params_for(p, kind):
+    """Sensible web_search / thinking params for this provider type."""
+    url = (p.get("url") or "").lower()
+    if provider_type(p) == "anthropic":
+        return {
+            "web_search": {"tools": [{"type": "web_search_20250305", "name": "web_search", "max_uses": 5}]},
+            "thinking": {"thinking": {"type": "enabled", "budget_tokens": 4000}},
+        }[kind]
+    no_native = ("api.openai.com", "generativelanguage.googleapis.com", "cloudflare.com")
+    if kind == "web_search":
+        if any(h in url for h in no_native):
+            return {CLIENT_WS: True}
+        return dict(DEFAULT_EXTRA_PARAMS["web_search"])
+    if "generativelanguage.googleapis.com" in url:
+        return {"reasoning_effort": "high"}
+    if any(h in url for h in no_native):
+        return {PROMPT_TH: True}
+    return dict(DEFAULT_EXTRA_PARAMS["thinking"])
+
+
+def _clean_params(params):
+    return {k: v for k, v in (params or {}).items() if not str(k).startswith("_")}
+
+
+def _merge_params(payload, params):
+    for k, v in _clean_params(params).items():
+        if k == "tools" and isinstance(v, list):
+            payload.setdefault("tools", []).extend(v)
+        else:
+            payload[k] = v
+
+
+# ---------- messages -> Anthropic format ----------
+def _as_blocks(c):
+    return [{"type": "text", "text": c}] if isinstance(c, str) else list(c)
+
+
+def _image_block(url):
+    m = re.match(r"data:([^;]+);base64,(.+)$", url or "", re.S)
+    if m:
+        return {"type": "image", "source": {"type": "base64", "media_type": m.group(1), "data": m.group(2)}}
+    return {"type": "image", "source": {"type": "url", "url": url}}
+
+
+def to_anthropic_messages(messages):
+    out = []
+    for m in messages:
+        role = m.get("role")
+        if role not in ("user", "assistant"):
+            continue
+        c = m.get("content")
+        if isinstance(c, list):
+            blocks = []
+            for it in c:
+                if not isinstance(it, dict):
+                    continue
+                if it.get("type") == "text":
+                    if it.get("text"):
+                        blocks.append({"type": "text", "text": it["text"]})
+                elif it.get("type") == "image_url":
+                    blocks.append(_image_block((it.get("image_url") or {}).get("url", "")))
+                else:
+                    blocks.append(it)
+            c = blocks
+        if not c or (isinstance(c, str) and not c.strip()):
+            continue
+        if out and out[-1]["role"] == role:           # Anthropic wants clean alternation
+            prev = out[-1]["content"]
+            if isinstance(prev, str) and isinstance(c, str):
+                out[-1]["content"] = prev + "\n\n" + c
+            else:
+                out[-1]["content"] = _as_blocks(prev) + _as_blocks(c)
+        else:
+            out.append({"role": role, "content": c})
+    while out and out[0]["role"] != "user":           # first message must be "user"
+        out.pop(0)
+    return out
+
+
+def build_request(provider, model, system_text, messages, ws_params=None, th_params=None,
+                  tools=None, task=False, max_tokens=None):
+    """-> (headers, payload) for either API type."""
+    if provider_type(provider) == "anthropic":
+        headers = {
+            "x-api-key": provider["key"],
+            "anthropic-version": ANTHROPIC_VERSION,
+            "Content-Type": "application/json",
+        }
+        payload = {
+            "model": model,
+            "messages": to_anthropic_messages(messages),
+            "max_tokens": max_tokens or (8192 if task else 2048),
+            "stream": False,
+        }
+        if system_text and system_text.strip():
+            payload["system"] = system_text
+        for params in (ws_params, th_params):
+            if params:
+                _merge_params(payload, params)
+        if tools:
+            payload.setdefault("tools", []).extend(tools)
+        budget = (payload.get("thinking") or {}).get("budget_tokens")
+        if isinstance(budget, int):                    # max_tokens must be bigger than the budget
+            payload["max_tokens"] = max(payload["max_tokens"], budget + 2048)
+        return headers, payload
+
+    headers = {
+        "Authorization": f"Bearer {provider['key']}",
+        "Content-Type": "application/json",
+        "X-Title": "Telegram AI Assistant",
+    }
+    msgs = list(messages)
+    if system_text and system_text.strip():
+        msgs = [{"role": "system", "content": system_text}] + msgs
+    payload = {"model": model, "messages": msgs, "stream": False}
+    if max_tokens:
+        payload["max_tokens"] = max_tokens
+    if is_google(provider["url"]):
+        payload["reasoning_effort"] = "low"            # much faster replies
+    for params in (ws_params, th_params):
+        if params:
+            _merge_params(payload, params)
+    if tools:
+        payload.setdefault("tools", []).extend(tools)
+    return headers, payload
+
+
+def send_chat(provider, headers, payload, timeout):
+    """POST + one retry on busy/transient errors. Anthropic-style gateways that
+    want 'Authorization: Bearer' instead of 'x-api-key' are detected on a 401."""
+    url = provider["url"]
+    r = post_json(url, headers, payload, timeout)
+    if r.status_code in RETRY_STATUS:
+        time.sleep(0.6)
+        r = post_json(url, headers, payload, timeout)
+    if r.status_code == 401 and "x-api-key" in headers:
+        h2 = {k: v for k, v in headers.items() if k != "x-api-key"}
+        h2["Authorization"] = f"Bearer {provider['key']}"
+        r2 = post_json(url, h2, payload, timeout)
+        if r2.status_code != 401:
+            headers.clear()
+            headers.update(h2)
+            return r2
+    return r
+
+
+# ---------- Anthropic response -> chat-completions shape ----------
+def _normalize_anthropic(blocks, stop=None):
+    text, reasoning, calls, sources = [], [], [], []
+    for b in blocks or []:
+        if not isinstance(b, dict):
+            continue
+        t = b.get("type")
+        if t == "text":
+            text.append(b.get("text", ""))
+            for c in b.get("citations") or []:
+                if isinstance(c, dict) and c.get("url"):
+                    sources.append({"title": c.get("title"), "url": c.get("url")})
+        elif t == "thinking":
+            reasoning.append(b.get("thinking", ""))
+        elif t in ("tool_use", "server_tool_use"):
+            calls.append({
+                "id": b.get("id", ""), "name": b.get("name", ""),
+                "arguments": json.dumps(b.get("input") or {}, ensure_ascii=False),
+                "server": t == "server_tool_use",
+            })
+        elif t == "web_search_tool_result":
+            cont = b.get("content")
+            if isinstance(cont, list):
+                for r in cont:
+                    if isinstance(r, dict) and r.get("url"):
+                        sources.append({"title": r.get("title"), "url": r.get("url")})
+    uniq, seen = [], set()
+    for s in sources:
+        if s["url"] not in seen:
+            seen.add(s["url"])
+            uniq.append(s)
+    return {
+        "choices": [{"message": {"content": "".join(text)}}],
+        "_reasoning": "\n".join(x for x in reasoning if x),
+        "_tool_calls": calls,
+        "_extras": {"sources": uniq[:30]} if uniq else {},
+        "_raw_content": blocks or [],
+        "_stop": stop,
+    }
+
+
+def parse_anthropic_sse(raw_text):
+    """For gateways that stream even when stream=false."""
+    blocks = {}
+    stop = None
+    for line in raw_text.splitlines():
+        line = line.strip()
+        if not line.startswith("data:"):
+            continue
+        try:
+            ev = json.loads(line[5:].strip())
+        except json.JSONDecodeError:
+            continue
+        et, idx = ev.get("type"), ev.get("index", 0)
+        if et == "content_block_start":
+            blocks[idx] = dict(ev.get("content_block") or {})
+            blocks[idx].setdefault("_json", "")
+        elif et == "content_block_delta" and idx in blocks:
+            d, b = ev.get("delta") or {}, blocks[idx]
+            if d.get("type") == "text_delta":
+                b["text"] = b.get("text", "") + d.get("text", "")
+            elif d.get("type") == "thinking_delta":
+                b["thinking"] = b.get("thinking", "") + d.get("thinking", "")
+            elif d.get("type") == "input_json_delta":
+                b["_json"] += d.get("partial_json", "")
+        elif et == "message_delta":
+            stop = (ev.get("delta") or {}).get("stop_reason") or stop
+    out = []
+    for i in sorted(blocks):
+        b = blocks[i]
+        j = b.pop("_json", "")
+        if b.get("type") in ("tool_use", "server_tool_use"):
+            try:
+                b["input"] = json.loads(j) if j else {}
+            except json.JSONDecodeError:
+                b["input"] = {}
+        out.append(b)
+    return _normalize_anthropic(out, stop)
+
+
+def parse_anthropic_response(response):
+    ctype = (response.headers.get("content-type") or "").lower()
+    if "text/event-stream" in ctype or response.text.lstrip().startswith(("event:", "data:")):
+        return parse_anthropic_sse(response.text)
+    data = response.json()
+    return _normalize_anthropic(data.get("content"), data.get("stop_reason"))
+
+
+def parse_provider_response(provider, response):
+    if provider_type(provider) == "anthropic":
+        return parse_anthropic_response(response)
+    return parse_chat_response(response)
+
+
+# ---------- bot-side web search (works with ANY provider) ----------
+WS_TOOL_DESC = ("Search the web for current information (news, prices, scores, who holds a "
+                "position now, latest versions, anything you are unsure about). "
+                "Returns titles, links and snippets.")
+_WS_SCHEMA = {"type": "object",
+              "properties": {"query": {"type": "string", "description": "short search query"}},
+              "required": ["query"]}
+
+SEARCH_UA = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Mobile Safari/537.36"
+
+
+def _strip_tags(s):
+    return html_lib.unescape(re.sub(r"<[^>]+>", "", s or "")).strip()
+
+
+def _tavily_key():
+    return os.environ.get("TAVILY_API_KEY") or load_settings().get("tavily_key") or ""
+
+
+def _search_tavily(query, key, n=5):
+    r = http_session.post(
+        "https://api.tavily.com/search",
+        json={"api_key": key, "query": query, "max_results": n, "include_answer": True},
+        timeout=25,
+    )
+    r.raise_for_status()
+    data = r.json()
+    res = [{"title": x.get("title", ""), "url": x.get("url", ""), "snippet": x.get("content", "")}
+           for x in data.get("results", [])[:n]]
+    if data.get("answer"):
+        res.insert(0, {"title": "Summary", "url": "", "snippet": data["answer"]})
+    return res
+
+
+def _search_ddg(query, n=5):
+    from urllib.parse import urlparse, parse_qs, unquote
+    r = http_session.post("https://html.duckduckgo.com/html/", data={"q": query},
+                          headers={"User-Agent": SEARCH_UA}, timeout=20)
+    r.raise_for_status()
+    res = []
+    for block in r.text.split('class="result__a"')[1:]:
+        href = re.search(r'href="([^"]+)"', block)
+        title = re.search(r">(.*?)</a>", block, re.S)
+        snip = re.search(r'class="result__snippet"[^>]*>(.*?)</a>', block, re.S)
+        if not href:
+            continue
+        url = html_lib.unescape(href.group(1))
+        if "uddg=" in url:
+            url = unquote(parse_qs(urlparse(url if url.startswith("http") else "https:" + url).query).get("uddg", [url])[0])
+        res.append({"title": _strip_tags(title.group(1)) if title else "", "url": url,
+                    "snippet": _strip_tags(snip.group(1)) if snip else ""})
+        if len(res) >= n:
+            break
+    return res
+
+
+def web_search_text(query, n=5):
+    """-> (text for the AI, [{title,url}]). Never raises."""
+    query = (query or "").strip()[:300]
+    if not query:
+        return "Empty search query.", []
+    res, err = [], ""
+    for name, fn in (("tavily", lambda: _search_tavily(query, _tavily_key(), n) if _tavily_key() else []),
+                     ("ddg", lambda: _search_ddg(query, n))):
+        try:
+            res = fn()
+        except Exception as e:
+            err = f"{name}: {type(e).__name__}"
+            continue
+        if res:
+            break
+    log_event("web_search", provider="bot-search", query=query, results=len(res), error=err)
+    if not res:
+        return f"No web results found for '{query}' ({err or 'empty'}). Answer from your own knowledge and say it is unverified.", []
+    lines = [f"Web results for: {query}"]
+    for i, x in enumerate(res, 1):
+        lines.append(f"{i}. {x['title']}\n   {x['url']}\n   {x['snippet'][:400]}")
+    return "\n".join(lines)[:6000], [{"title": x["title"], "url": x["url"]} for x in res if x["url"]]
+
+
+def _now_bd_text():
+    return dtm.datetime.now(BD_TZ).strftime("%A, %d %B %Y, %I:%M %p (Bangladesh time)")
+
+
+THINK_PROMPT = (
+    "THINKING MODE: First reason through the request carefully, step by step, inside "
+    "<think>...</think> (private, never shown to the user). Then write the final reply AFTER "
+    "</think>. The final reply must contain no reasoning text - only the message for the user, "
+    "following all the style and language rules above."
+)
+WS_TOOL_PROMPT = (
+    "You have a web_search tool. For anything current or uncertain (news, prices, scores, who "
+    "holds a position now, latest versions, dates) call it BEFORE answering instead of guessing. "
+    "Today is {now}. Do not mention the tool in the final reply."
+)
+WS_INJECT_PROMPT = (
+    "LIVE WEB SEARCH RESULTS (fetched just now, today is {now}). Use them for facts that may have "
+    "changed; if they do not contain the answer say you are not sure. Do not mention this block.\n{results}"
+)
+
+
+def _last_user_text(messages):
+    for m in reversed(messages):
+        if m.get("role") == "user":
+            c = m.get("content")
+            if isinstance(c, list):
+                c = " ".join(i.get("text", "") for i in c if isinstance(i, dict) and i.get("type") == "text")
+            if c:
+                return str(c)
+    return ""
+
+
+def _append_tool_round(ptype, payload, result, outputs):
+    """Adds the assistant tool call + our tool results to payload['messages']."""
+    if ptype == "anthropic":
+        payload["messages"].append({"role": "assistant", "content": result.get("_raw_content") or []})
+        payload["messages"].append({"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": tc["id"], "content": out} for tc, out in outputs
+        ]})
+        return
+    raw = result.get("_raw_tool_calls")
+    if not raw:
+        raw = [{"id": tc["id"], "type": "function",
+                "function": {"name": tc["name"], "arguments": tc["arguments"] or "{}"}}
+               for tc, _ in outputs]
+    payload["messages"].append({"role": "assistant", "content": (result["choices"][0]["message"].get("content") or None),
+                                "tool_calls": raw})
+    for tc, out in outputs:
+        payload["messages"].append({"role": "tool", "tool_call_id": tc["id"], "name": tc["name"], "content": out})
+
+
+def _chat_attempt(provider, model, system_text, messages, ws_mode, th_mode, task, timeout):
+    """One full request (with the bot-side search loop if ws_mode == 'tool').
+    -> (result|None, status, error)"""
+    ptype = provider_type(provider)
+    ws_p = provider.get("web_search_params") or {}
+    th_p = provider.get("thinking_params") or {}
+    sys_text = system_text or ""
+    if th_mode == "prompt":
+        sys_text += "\n\n" + THINK_PROMPT
+    tools = None
+    if ws_mode == "tool":
+        sys_text += "\n\n" + WS_TOOL_PROMPT.format(now=_now_bd_text())
+        tools = [{"name": "web_search", "description": WS_TOOL_DESC, "input_schema": _WS_SCHEMA}] \
+            if ptype == "anthropic" else \
+            [{"type": "function", "function": {"name": "web_search", "description": WS_TOOL_DESC, "parameters": _WS_SCHEMA}}]
+    elif ws_mode == "inject":
+        info, _src = web_search_text(_last_user_text(messages)[:200])
+        sys_text += "\n\n" + WS_INJECT_PROMPT.format(now=_now_bd_text(), results=info)
+
+    headers, payload = build_request(
+        provider, model, sys_text, messages,
+        ws_params=ws_p if ws_mode == "native" else None,
+        th_params=th_p if th_mode == "native" else None,
+        tools=tools, task=task,
+    )
+    acc_calls, acc_sources = [], []
+    for rnd in range(SEARCH_MAX_ROUNDS + 1):
+        if tools and rnd == SEARCH_MAX_ROUNDS:        # out of rounds: force a text answer
+            payload["tool_choice"] = {"type": "none"} if ptype == "anthropic" else "none"
+        r = send_chat(provider, headers, payload, timeout)
+        if r.status_code != 200:
+            return None, r.status_code, _api_error(r)
+        result = parse_provider_response(provider, r)
+        mine = [tc for tc in result.get("_tool_calls", []) if tc.get("name") == "web_search" and not tc.get("server")]
+        if tools and mine and rnd < SEARCH_MAX_ROUNDS:
+            outputs = []
+            for i, tc in enumerate(mine):
+                tc["id"] = tc.get("id") or f"call_{rnd}_{i}"
+                try:
+                    q = (json.loads(tc.get("arguments") or "{}") or {}).get("query", "")
+                except json.JSONDecodeError:
+                    q = ""
+                out, src = web_search_text(q)
+                outputs.append((tc, out))
+                acc_sources += src
+            acc_calls += mine
+            _append_tool_round(ptype, payload, result, outputs)
+            continue
+        if acc_calls:
+            result["_tool_calls"] = acc_calls + [c for c in result.get("_tool_calls", []) if c not in mine]
+        if acc_sources:
+            result.setdefault("_extras", {})["sources"] = acc_sources[:30]
+        return result, 200, None
+    return None, 0, "search loop ended"
+
+
+def run_chat(provider, model, system_text, messages, ws=False, th=False, task=False, timeout=60):
+    """Single entry point for every chat call.
+    -> (result|None, http_status, error). result is chat-completions shaped and has
+    result['_modes'] = {'ws': ..., 'th': ...} telling which method actually worked."""
+    ws_p = provider.get("web_search_params") or {}
+    th_p = provider.get("thinking_params") or {}
+    ws_chain = (["tool", "inject"] if ws_p.get(CLIENT_WS) else ["native", "tool", "inject"]) if ws else [None]
+    th_chain = (["prompt"] if th_p.get(PROMPT_TH) else ["native", "prompt"]) if th else [None]
+    levels = max(len(ws_chain), len(th_chain))
+    result, status, err = None, 0, "no attempt"
+    for lvl in range(levels):
+        ws_mode = ws_chain[min(lvl, len(ws_chain) - 1)]
+        th_mode = th_chain[min(lvl, len(th_chain) - 1)]
+        result, status, err = _chat_attempt(provider, model, system_text, messages, ws_mode, th_mode, task, timeout)
+        if result is not None:
+            result["_modes"] = {"ws": ws_mode, "th": th_mode}
+            return result, 200, None
+        if status not in PARAM_REJECTED or lvl + 1 >= levels:
+            break
+        log_event("native_fallback", provider=provider.get("name"), model=model, status=status,
+                  ws=ws_mode, th=th_mode, note="provider rejected the request, trying the next method")
+    return None, status, err
+
+
+def fetch_models_for(p):
+    """Model list for a provider dict (url/key/type)."""
+    return fetch_models(api_base_from_url(p["url"]), p["key"], api_type=provider_type(p))
+
 
 
 # ============================================================
@@ -724,7 +1257,8 @@ def log_thinking_search(provider_name, model_name, question, result, think_text,
 
     lines = [
         f"[{dtm.datetime.now(BD_TZ).strftime('%Y-%m-%d %H:%M:%S')}] {provider_name} / {model_name}",
-        f"Thinking: {'ON' if th_on else 'OFF'} | Web Search: {'ON' if ws_on else 'OFF'}",
+        f"Thinking: {'ON' if th_on else 'OFF'} | Web Search: {'ON' if ws_on else 'OFF'}"
+        + (f" | method: search={result['_modes'].get('ws')}, think={result['_modes'].get('th')}" if result.get("_modes") else ""),
         f"QUESTION: {str(question)[:500]}",
     ]
     if reasoning:
@@ -932,6 +1466,30 @@ def looks_like_code(text):
 
 def get_task_mode():
     return bool(load_settings().get("task_mode", True))
+
+
+def get_task_provider():
+    """Provider chosen for task mode in /settings -> Task AI (None = same as chat)."""
+    pid = load_settings().get("task_provider")
+    p = find_provider(pid) if pid else None
+    return p if (p and p.get("key") and p.get("models")) else None
+
+
+def get_task_model():
+    return (load_settings().get("task_model") or "").strip()
+
+
+def task_ai_label():
+    p = get_task_provider()
+    return f"{p['name']} / {get_task_model() or 'auto'}" if p else "same as chat AI"
+
+
+def task_display_model():
+    p = get_task_provider()
+    if p:
+        return get_task_model() or p["models"][0]
+    ops = ordered_providers()
+    return ops[0]["models"][0] if ops and ops[0].get("models") else "AI"
 
 
 def will_run_task_mode(user_text):
@@ -1558,24 +2116,15 @@ def pick_character():
         for model_name in provider.get("models", []):
             tag = f"{provider['name']} / {model_name}"
             try:
-                headers = {"Authorization": f"Bearer {provider['key']}", "Content-Type": "application/json"}
-                payload = {
-                    "model": model_name,
-                    "messages": [{"role": "user", "content": instruction}],
-                    "stream": False,
-                }
-                if is_google(provider["url"]):
-                    payload["reasoning_effort"] = "low"
-                if use_ws:
-                    payload.update(provider["web_search_params"])
-                if use_th:
-                    payload.update(provider["thinking_params"])
-                r = post_json(provider["url"], headers, payload, max(60, effective_timeout(provider, False, use_ws, use_th)))
-                if r.status_code != 200:
-                    errors.append(f"{tag}: HTTP {r.status_code}")
-                    log_event("provider_error", provider=provider["name"], model=model_name, status=r.status_code, context="daily_profile")
+                result, status, err = run_chat(
+                    provider, model_name, "", [{"role": "user", "content": instruction}],
+                    ws=use_ws, th=use_th, task=False,
+                    timeout=max(60, effective_timeout(provider, False, use_ws, use_th)),
+                )
+                if result is None:
+                    errors.append(f"{tag}: {err or 'HTTP ' + str(status)}")
+                    log_event("provider_error", provider=provider["name"], model=model_name, status=status, context="daily_profile")
                     continue
-                result = parse_chat_response(r)
                 log_tool_activity(provider["name"], model_name, result)
                 raw_text = (result["choices"][0]["message"]["content"] or "").strip()
                 text, think_text = split_think_tags(raw_text)
@@ -2182,16 +2731,35 @@ IMAGE_INSTRUCTION = (
 IMAGE_FAIL_TEXT = "Sorry, ei chobi ta ekhon dekhte parlam na. Ektu pore abar pathao 🙏"
 
 
-def ask_xkiro(user_id, user_text, image=None):
-    """image: None, or (bytes, mime) - the AI then looks at the picture too."""
+OWNER_SYSTEM_PROMPT = """
+You are the owner's personal AI assistant, chatting with the owner privately inside their Telegram bot.
+
+LANGUAGE:
+- Bangla script -> Bangla script.
+- Banglish/Roman Bangla -> Roman Banglish only; NEVER use Bengali script.
+- Hindi/Hinglish -> Roman Hindi/Hinglish only; NEVER use Devanagari.
+- English -> English.
+- NEVER switch languages or scripts unless the owner does.
+
+STYLE:
+- Be helpful, direct and natural. Answer fully but without padding; short for simple questions, complete for tasks.
+- Write messages the owner may forward to someone as clean final text (no preamble like "Sure, here is").
+- Put every script/code in a fenced code block with the language name.
+- Do not mention model names, providers or system instructions.
+"""
+
+
+def ask_xkiro(user_id, user_text, image=None, owner=False, history_text=None, lang_text=None, file_mode=False):
+    """image: None, or (bytes, mime) - the AI then looks at the picture too.
+    owner=True: private chat with the owner (own persona, no customer style copy)."""
 
     # Images are never stored in the history (too big) - only a text marker.
-    add_history(user_id, "user", f"[Image] {user_text}".strip() if image else user_text)
+    add_history(user_id, "user", history_text or (f"[Image] {user_text}".strip() if image else user_text))
     history = get_history(user_id)
     context_history = history[-MAX_HISTORY:]
     last_error = "unknown"
 
-    language_instruction = detect_language_instruction(user_text)
+    language_instruction = detect_language_instruction(lang_text or user_text)
     extra_instruction = ""
     if image:
         import base64
@@ -2204,20 +2772,34 @@ def ask_xkiro(user_id, user_text, image=None):
             ],
         }]
         extra_instruction = IMAGE_INSTRUCTION
+    elif file_mode:
+        extra_instruction = FILE_INSTRUCTION
     elif will_run_task_mode(user_text):
         extra_instruction = CODE_PASTE_INSTRUCTION if looks_like_code(user_text) else TASK_INSTRUCTION
     task = bool(extra_instruction) and not image
+    if history_text and not image:     # the history keeps a short marker; the model gets the full text now
+        context_history = context_history[:-1] + [{"role": "user", "content": user_text}]
     if task:
         print(">>> TASK MODE")
     if image:
         print(">>> IMAGE ANALYSIS")
     tried_vision = False
-    style_guide = "" if task else build_style_guide(user_id, user_text)
+    style_guide = "" if (task or owner) else build_style_guide(user_id, user_text)
     if style_guide:
         print(">>> STYLE GUIDE: this person's chat with you is used")
 
     # Try the active provider first, then the others as fallback.
-    for provider in ordered_providers():
+    # Task mode can have its own AI (provider + model) set in /settings -> Task AI.
+    providers = ordered_providers()
+    task_pid, task_pref = None, None
+    if task:
+        tp = get_task_provider()
+        if tp:
+            task_pid, task_pref = tp["id"], get_task_model()
+            providers = [tp] + [p for p in providers if p["id"] != tp["id"]]
+            print(f">>> TASK AI: {tp['name']} / {task_pref or 'auto'}")
+
+    for provider in providers:
         if not (provider["key"] and provider["url"] and provider["models"]):
             continue
         if image and not provider.get("vision", True):
@@ -2225,33 +2807,19 @@ def ask_xkiro(user_id, user_text, image=None):
         if image:
             tried_vision = True
 
-        provider_name = provider["name"]
+        models_to_try = list((provider.get("vision_models") or provider["models"]) if image else provider["models"])
+        if task and provider["id"] == task_pid and task_pref:
+            models_to_try = [task_pref] + [m for m in models_to_try if m != task_pref]
 
-        headers = {
-            "Authorization": f"Bearer {provider['key']}",
-            "Content-Type": "application/json",
-            "X-Title": "Telegram AI Assistant",
-        }
+        system_text = (
+            (OWNER_SYSTEM_PROMPT if owner else get_system_prompt()) + "\n\n" + language_instruction
+            + (("\n\n" + extra_instruction) if extra_instruction else "")
+            + (("\n\n" + style_guide) if style_guide else "")
+        )
 
-        models_to_try = (provider.get("vision_models") or provider["models"]) if image else provider["models"]
         for model_name in models_to_try:
-            payload = {
-                "model": model_name,
-                "messages": [
-                    {"role": "system", "content": get_system_prompt() + "\n\n" + language_instruction + (("\n\n" + extra_instruction) if extra_instruction else "") + (("\n\n" + style_guide) if style_guide else "")},
-                ] + context_history,
-                "stream": False,
-            }
-
-            if is_google(provider["url"]):
-                payload["reasoning_effort"] = "low"   # much faster replies
-
             ws_now = False if image else use_web_search(provider, user_text)
             th_now = False if image else use_thinking(provider, user_text, task)
-            if ws_now:
-                payload.update(provider["web_search_params"])
-            if th_now:
-                payload.update(provider["thinking_params"])
             if ws_now or th_now:
                 print(">>> " + " + ".join(x for x, on in (("WEB SEARCH", ws_now), ("THINKING", th_now)) if on))
 
@@ -2259,23 +2827,19 @@ def ask_xkiro(user_id, user_text, image=None):
                 # Task/code requests can take much longer to finish (long output,
                 # no token cap) - don't cut them off with the short chat timeout.
                 call_timeout = effective_timeout(provider, task, ws_now, th_now)
-                response = post_json(provider["url"], headers, payload, call_timeout)
-
-                if response.status_code in {408, 429, 500, 502, 503, 504}:
-                    # Often a transient "server busy" - retry this same model once.
-                    time.sleep(0.6)
-                    response = post_json(provider["url"], headers, payload, call_timeout)
-
-                if response.status_code != 200:
-                    last_error = f"{provider['name']} / {model_name}: HTTP {response.status_code}"
-                    print(f"\n{provider['name']} {model_name} ERROR: {response.status_code}")
-                    log_event("provider_error", provider=provider["name"], model=model_name, status=response.status_code)
+                result, status, err = run_chat(
+                    provider, model_name, system_text, context_history,
+                    ws=ws_now, th=th_now, task=task, timeout=call_timeout,
+                )
+                if result is None:
+                    last_error = f"{provider['name']} / {model_name}: {err or 'HTTP ' + str(status)}"
+                    print(f"\n{provider['name']} {model_name} ERROR: {status}")
+                    log_event("provider_error", provider=provider["name"], model=model_name, status=status)
                     # Do not print response bodies: they can contain provider metadata.
-                    if response.status_code in {408, 429, 500, 502, 503, 504}:
+                    if status in RETRY_STATUS:
                         break
                     continue
 
-                result = parse_chat_response(response)
                 log_tool_activity(provider["name"], model_name, result)
                 choices = result.get("choices", [])
                 if not choices:
@@ -2304,7 +2868,8 @@ def ask_xkiro(user_id, user_text, image=None):
                     log_event("provider_empty", provider=provider["name"], model=model_name, reason="empty content")
                     continue
 
-                reply = ensure_ai_identity(user_text, reply)
+                if not owner:
+                    reply = ensure_ai_identity(user_text, reply)
                 add_history(user_id, "assistant", reply[:3000])
                 print(f">>> AI PROVIDER: {provider['name']}")
                 print(f">>> AI MODEL: {model_name}")
@@ -2459,10 +3024,18 @@ def is_recent_ai_message(chat_id):
 # MANUAL ONLINE / OFFLINE BUTTON (no second account needed)
 # ============================================================
 
+OWNER_HELP = (
+    "\n\n💬 Ekhane jekono message likhle AI reply dibe (chat, chobi banano, task/script, photo dekha/edit).\n"
+    "📄 File (code/text/PDF/DOCX) pathao + caption e bolo ki change korbe, AI bolbe ba change kore file ferot dibe.\n"
+    "📤 Pathate: AI answer er niche button, ba likho \"last ke pathao: text\" / \"@user ke bolo je ...\" / kono message e reply kore \"last ke pathao\" (notun message hishebe jay, forward na). /contacts\n"
+    "🧰 Task er jonno alada AI: /taskai (ba provider er bhetor theke). /providers, /settings."
+)
+
+
 def status_text():
     if user_is_online:
-        return "🟢 You are ONLINE\nAI auto-reply: OFF\n\nOffline jete chaile niche button chapo."
-    return "🔴 You are OFFLINE\nAI auto-reply: ON\n\nOnline ashle niche button chapo."
+        return "🟢 You are ONLINE\nAI auto-reply: OFF\n\nOffline jete chaile niche button chapo." + OWNER_HELP
+    return "🔴 You are OFFLINE\nAI auto-reply: ON\n\nOnline ashle niche button chapo." + OWNER_HELP
 
 
 def status_keyboard():
@@ -2612,7 +3185,7 @@ def providers_text():
 def providers_keyboard():
     rows = []
     for p in API_PROVIDERS:
-        mark = "✅ " if p["id"] == ACTIVE_PROVIDER["id"] else ""
+        mark = ("✅ " if p["id"] == ACTIVE_PROVIDER["id"] else "") + ("🧰 " if load_settings().get("task_provider") == p["id"] else "")
         rows.append([InlineKeyboardButton(f"{mark}{p['name'][:28]}  ›", callback_data=f"p_open:{p['id']}")])
     rows.append([
         InlineKeyboardButton("➕ ChatGPT", callback_data="p_add:chatgpt"),
@@ -2621,6 +3194,10 @@ def providers_keyboard():
     rows.append([
         InlineKeyboardButton("➕ Cloudflare", callback_data="p_add:cloudflare"),
         InlineKeyboardButton("➕ Custom API", callback_data="p_add:custom"),
+    ])
+    rows.append([
+        InlineKeyboardButton("➕ Claude (Anthropic)", callback_data="p_add:anthropic"),
+        InlineKeyboardButton("➕ Anthropic-compatible", callback_data="p_add:anthropic_custom"),
     ])
     rows.append([InlineKeyboardButton(f"🖼 Image API ({len(img_list())})", callback_data="i_menu")])
     rows.append(nav_row("p_back"))
@@ -2640,21 +3217,27 @@ def detail_text(p):
     th_mode = provider_mode(p, "thinking")
     names = {"off": "OFF", "auto": "AUTO ✅ (shudhu jokhon lage)", "on": "ON ✅ (protibar)"}
     return (
-        f"⚙️ {p['name']}  ({active})\n\n"
+        f"⚙️ {p['name']}  ({active})\n"
+        f"Chat AI: {'✅' if p['id'] == ACTIVE_PROVIDER['id'] else '–'}   Task AI: "
+        f"{('✅ (' + (get_task_model() or 'auto') + ')') if load_settings().get('task_provider') == p['id'] else '–'}\n\n"
+        f"API type: {'Anthropic (/v1/messages)' if provider_type(p) == 'anthropic' else 'OpenAI-compatible (/chat/completions)'}\n"
         f"URL: {p['url']}\n"
         f"Model: {', '.join(p['models'])}\n"
         f"Key: {mask(p['key'])}\n"
         f"Timeout: {p.get('timeout', 25)}s  (slow hole fast e porer provider e jabe)"
         f"{'  [Thinking/Search challe minimum ' + str(THINKING_TIMEOUT_FLOOR) + 's]' if (ws_mode != 'off' or th_mode != 'off') else ''}\n\n"
         f"🔎 Web Search: {names[ws_mode]}"
-        f"{' (params nai!)' if ws_mode != 'off' and not p.get('web_search_params') else ''}\n"
+        f"{' (params nai!)' if ws_mode != 'off' and not p.get('web_search_params') else ''}"
+        f"{' [bot nijei search kore]' if (p.get('web_search_params') or {}).get(CLIENT_WS) else ''}\n"
         f"🧠 Thinking: {names[th_mode]}"
-        f"{' (params nai!)' if th_mode != 'off' and not p.get('thinking_params') else ''}\n"
+        f"{' (params nai!)' if th_mode != 'off' and not p.get('thinking_params') else ''}"
+        f"{' [<think> prompt]' if (p.get('thinking_params') or {}).get(PROMPT_TH) else ''}\n"
         f"👁 Vision (chobi dekha): {'ON ✅' if p.get('vision', True) else 'OFF'}"
         f"{' | model: ' + ', '.join(p['vision_models']) if p.get('vision_models') else ''}\n\n"
         "AUTO = bot nijei bujhe kokhon lagbe (jemon khobor/dam/aj-ker prosno -> search; "
         "kothin prosno/code/hishab -> thinking). ON = protibar. Button chapte chapte "
-        "OFF → AUTO → ON → OFF."
+        "OFF → AUTO → ON → OFF.\n"
+        "Provider er nijer search/thinking na thakleo bot nijei fallback kore (🧪 Test Search/Think chepe dekho)."
     )
 
 
@@ -2669,6 +3252,10 @@ def detail_keyboard(p):
         [InlineKeyboardButton("📥 Fetch models (provider ki ki model dey)", callback_data=f"p_fetch:{pid}:models")],
         [InlineKeyboardButton("🌐 URL", callback_data=f"p_edit:{pid}:url"),
          InlineKeyboardButton("📛 Name", callback_data=f"p_edit:{pid}:name")],
+        [InlineKeyboardButton(f"🔌 API type: {provider_type(p).upper()} (chapo = bodlao)", callback_data=f"p_type:{pid}")],
+        [InlineKeyboardButton(
+            "✅ Task AI (ei provider) - model bodlao" if load_settings().get("task_provider") == pid else "🧰 Task er jonno eta use koro",
+            callback_data=f"s_tai_p:{pid}")],
         [InlineKeyboardButton("⏱ Timeout", callback_data=f"p_edit:{pid}:timeout")],
         [InlineKeyboardButton(
             f"🔎 Web Search: {provider_mode(p, 'web_search').upper()}",
@@ -2684,7 +3271,8 @@ def detail_keyboard(p):
         ), InlineKeyboardButton("✏️", callback_data=f"p_edit:{pid}:vision_models"),
            InlineKeyboardButton("📥", callback_data=f"p_fetch:{pid}:vision_models")],
         [InlineKeyboardButton("🧪 Test", callback_data=f"p_test:{pid}"),
-         InlineKeyboardButton("🗑 Delete", callback_data=f"p_del:{pid}")],
+         InlineKeyboardButton("🧪 Test Search/Think", callback_data=f"p_testfeat:{pid}")],
+        [InlineKeyboardButton("🗑 Delete", callback_data=f"p_del:{pid}")],
         [InlineKeyboardButton("📋 Logs", callback_data=f"p_logs:{pid}")],
         nav_row("p_menu"),
     ]
@@ -2699,14 +3287,19 @@ FIELD_PROMPTS = {
     "vision_models": "Chobi dekhar jonno model (jemon gpt-4o). Ekadhik hole comma diye. Normal model e-i chalate chaile - likho.",
     "timeout": "Timeout koto second hobe? (number, 5 theke 60). Kom mane fast fallback, beshi mane slow provider o chance pabe.",
     "web_search_params": (
-        "Tomar provider er playground e Web Search ON korle je extra JSON field pathay, "
-        "hubohu seta JSON hishebe pathao (jemon {\"tools\": [...]}). Eta tokhoni jabe jokhon "
-        "Web Search toggle ON thakbe. Bondho korte \"off\" likho."
+        "Web Search param. Likho:\n"
+        "• default - ei provider type er jonno thik params\n"
+        "• client - bot nijei search kore AI ke result dey (jekono provider e cholbe)\n"
+        "• ba provider er JSON field hubohu (jemon {\"tools\": [...]})\n"
+        "• off - bondho\n"
+        "Provider param na bujhle bot nijei porer method e chole jabe."
     ),
     "thinking_params": (
-        "Tomar provider er playground e Thinking/Reasoning ON korle je extra JSON field "
-        "pathay, hubohu seta JSON hishebe pathao. Eta tokhoni jabe jokhon Thinking toggle ON "
-        "thakbe. Bondho korte \"off\" likho."
+        "Thinking param. Likho:\n"
+        "• default - ei provider type er jonno thik params\n"
+        "• prompt - <think> prompt diye (jekono model e cholbe)\n"
+        "• ba provider er JSON field hubohu (jemon {\"thinking\": {\"type\": \"enabled\", \"budget_tokens\": 4000}})\n"
+        "• off - bondho"
     ),
     "extra_params": (
         "Tomar provider er playground e web search / thinking ON korle je extra "
@@ -2723,6 +3316,8 @@ def settings_text():
         f"Intro message:\n{get_intro()}\n\n"
         f"System prompt: {len(get_system_prompt())} characters\n"
         f"Task mode: {'ON' if get_task_mode() else 'OFF'} (script/code/task banano)\n"
+        f"Task AI: {task_ai_label()}\n"
+        f"Search API: {'Tavily key set' if _tavily_key() else 'DuckDuckGo (free, key lage na)'}\n"
         f"Photo features: {'ON' if get_photo_mode() else 'OFF'} (customer er chobi dekha + edit)\n"
         f"Style copy: {'ON' if get_style_mode() else 'OFF'} ({style_stats()})"
     )
@@ -2735,6 +3330,8 @@ def settings_keyboard():
             f"🧰 Task mode: {'ON' if get_task_mode() else 'OFF'}",
             callback_data="s_task"
         )],
+        [InlineKeyboardButton(f"🤖 Task AI: {task_ai_label()}"[:60], callback_data="s_tai")],
+        [InlineKeyboardButton("🔎 Search API key (Tavily, optional)", callback_data="s_edit:tavily_key")],
         [InlineKeyboardButton(
             f"📷 Photo features: {'ON' if get_photo_mode() else 'OFF'}",
             callback_data="s_photo"
@@ -2996,21 +3593,43 @@ async def image_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
 def test_provider(p):
     """Small real request so wrong keys/models are caught immediately."""
     try:
-        r = requests.post(
-            p["url"],
-            headers={"Authorization": f"Bearer {p['key']}", "Content-Type": "application/json"},
-            json={
-                "model": p["models"][0],
-                "messages": [{"role": "user", "content": "Say hi in one word."}],
-                "max_tokens": 20,
-            },
-            timeout=20,
-        )
+        headers, payload = build_request(
+            p, p["models"][0], "", [{"role": "user", "content": "Say hi in one word."}], max_tokens=20)
+        r = send_chat(p, headers, payload, 25)
         if r.status_code == 200:
             return True, "OK"
-        return False, f"HTTP {r.status_code}"
+        return False, _api_error(r)
     except Exception as e:
         return False, f"{type(e).__name__}: {str(e)[:150]}"
+
+
+def test_features(p):
+    """Checks that Web Search + Thinking really work on this provider."""
+    model = p["models"][0]
+    q = "Who is the current Secretary-General of the United Nations? Think first, then answer in one line."
+    probe = dict(p)
+    probe["web_search_params"] = p.get("web_search_params") or default_params_for(p, "web_search")
+    probe["thinking_params"] = p.get("thinking_params") or default_params_for(p, "thinking")
+    try:
+        result, status, err = run_chat(probe, model, "You are a helpful assistant.",
+                                       [{"role": "user", "content": q}], ws=True, th=True, timeout=120)
+    except Exception as e:
+        return f"⚠️ {type(e).__name__}: {str(e)[:150]}"
+    if result is None:
+        return f"⚠️ Fail: {err or status}"
+    reply, think = split_think_tags((result["choices"][0]["message"].get("content") or ""))
+    modes = result.get("_modes") or {}
+    calls = [c for c in result.get("_tool_calls", []) if c.get("name") == "web_search"]
+    src_n = len((result.get("_extras") or {}).get("sources", []))
+    reasoning = bool((result.get("_reasoning") or "").strip() or think)
+    names = {"native": "provider er nijer feature", "tool": "bot-side search (tool)",
+             "inject": "bot search result prompt e boshiye", "prompt": "<think> prompt", None: "-"}
+    return (
+        f"🔎 Web Search: {names.get(modes.get('ws'))}"
+        f"{' - ' + str(len(calls)) + ' ta search' if calls else ''}{' - ' + str(src_n) + ' ta source' if src_n else ''}\n"
+        f"🧠 Thinking: {names.get(modes.get('th'))}{' - reasoning pawa gese' if reasoning else ''}\n\n"
+        f"Answer: {fit(reply, 300)}"
+    )
 
 
 async def providers_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -3022,6 +3641,28 @@ async def providers_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await send_persist(context, update.effective_chat.id, context.bot.send_message(
         chat_id=update.effective_chat.id, text=providers_text(), reply_markup=providers_keyboard()
     ))
+
+
+def task_ai_panel():
+    cfg = load_settings()
+    rows = [[InlineKeyboardButton(
+        f"{'✅ ' if cfg.get('task_provider') == p['id'] else ''}{p['name'][:28]}",
+        callback_data=f"s_tai_p:{p['id']}")] for p in API_PROVIDERS]
+    rows.append([InlineKeyboardButton("♻️ Same as chat AI", callback_data="s_tai_clear")])
+    rows.append(nav_row("s_menu"))
+    text = (f"🤖 Task AI\n\nChat AI: {ordered_providers()[0]['name'] if ordered_providers() else '-'}\n"
+            f"Task AI: {task_ai_label()}\n\n"
+            "Tomar add kora provider gulo theke ekta baachai koro - script/code/task/file e oita cholbe, "
+            "normal chat e chat AI-i cholbe. Task AI fail korle onno provider fallback hishebe cholbe.")
+    return text, InlineKeyboardMarkup(rows)
+
+
+async def taskai_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    if not user or user.id != MY_USER_ID or not update.message:
+        return
+    text, markup = task_ai_panel()
+    await update.message.reply_text(text, reply_markup=markup)
 
 
 async def settings_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -3040,6 +3681,7 @@ async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not user or user.id != MY_USER_ID or not update.message:
         return
     context.user_data.pop("setup", None)
+    context.user_data.pop("send_pending", None)
     await delete_command(update)
     await send_ephemeral(context, update.effective_chat.id, context.bot.send_message(
         chat_id=update.effective_chat.id, text="Cancelled. /providers diye abar shuru korte paro.",
@@ -3129,7 +3771,7 @@ async def provider_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if new != "off" and not p.get(f"{kind}_params"):
             # Most providers use this same simple convention - filled in as a
             # default; ✏️ can override it for providers that need something else.
-            p[f"{kind}_params"] = dict(DEFAULT_EXTRA_PARAMS[kind])
+            p[f"{kind}_params"] = default_params_for(p, kind)
             msg += "\n(default params lagano hoyeche, ✏️ diye change korte paro)"
         await query.answer(msg, show_alert=True)
         save_providers()
@@ -3159,7 +3801,7 @@ async def provider_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.answer("Age API key dao", show_alert=True)
             return
         await query.answer("Model list anchi...")
-        ids, err = await asyncio.to_thread(fetch_models, api_base_from_url(p["url"]), p["key"])
+        ids, err = await asyncio.to_thread(fetch_models_for, p)
         ids = filter_models(ids, "chat")
         if err or not ids:
             await send_ephemeral(context, query.message.chat_id, query.message.reply_text(
@@ -3173,8 +3815,91 @@ async def provider_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await show(models_picker_text(ml), models_picker_keyboard(ml))
         return
 
+    if data == "p_addfetch":
+        st = context.user_data.get("setup")
+        if not st or st.get("step") != "model" or st.get("kind"):
+            await query.answer("Setup shesh ba purono - abar ➕ chapo", show_alert=True)
+            return
+        d, preset = st["data"], st["preset"]
+        tmp = {"url": resolve_url(d.get("url") or PRESETS[preset]["url"], d.get("account_id")),
+               "key": d["key"], "type": preset_type(preset)}
+        await query.answer("Model list anchi...")
+        ids, err = await asyncio.to_thread(fetch_models_for, tmp)
+        ids = filter_models(ids, "chat")
+        if err or not ids:
+            await send_ephemeral(context, query.message.chat_id, query.message.reply_text(
+                f"⚠️ Model list ana gelo na: {err or 'list khali'}\n\n"
+                "Ei provider /models support na-o korte pare - model er naam nijei likhe pathao.",
+                reply_markup=model_step_markup()
+            ))
+            return
+        ml = {"scope": "p", "pid": "new", "kind": "models", "name": d.get("name") or PRESETS[preset]["label"],
+              "models": ids, "page": 0, "adding": True, "picked": []}
+        context.user_data["mlist"] = ml
+        await show(models_picker_text(ml), models_picker_keyboard(ml))
+        return
+
+    if data == "p_adddone":
+        st = context.user_data.get("setup")
+        ml = context.user_data.get("mlist")
+        if not st or not ml or not ml.get("adding"):
+            await query.answer("Setup purono - abar ➕ chapo", show_alert=True)
+            return
+        if not ml.get("picked"):
+            await query.answer("Kom pokkhe 1 ta model tap koro", show_alert=True)
+            return
+        await query.answer("Adding...")
+        await finish_add_provider(context, query.message.chat_id, st, list(ml["picked"]))
+        return
+
+    if data.startswith("p_type:"):
+        p = find_provider(data.split(":", 1)[1])
+        if not p:
+            await query.answer()
+            return
+        new = "openai" if provider_type(p) == "anthropic" else "anthropic"
+        p["type"] = new
+        p["url"] = normalize_chat_url(api_base_from_url(p["url"]), new)
+        for kind in ("web_search", "thinking"):
+            if provider_mode(p, kind) != "off":
+                p[f"{kind}_params"] = default_params_for(p, kind)
+        save_providers()
+        await query.answer(f"API type: {new.upper()} ✅ (URL ar params update holo)", show_alert=True)
+        await show(detail_text(p), detail_keyboard(p))
+        return
+
+    if data.startswith("p_testfeat:"):
+        p = find_provider(data.split(":", 1)[1])
+        if not p:
+            await query.answer()
+            return
+        await query.answer("Test cholche, 1-2 minute lagte pare...", show_alert=True)
+        info = await asyncio.to_thread(test_features, p)
+        await send_ephemeral(context, query.message.chat_id, query.message.reply_text(
+            f"🧪 {p['name']}\n\n{info}", reply_markup=back_markup(f"p_open:{p['id']}")
+        ))
+        return
+
     if data.startswith("p_page:") or data.startswith("p_pick:"):
         ml = context.user_data.get("mlist")
+        if ml and ml.get("adding") and ml.get("scope") == "p":
+            num = int(data.split(":", 1)[1])
+            if data.startswith("p_page:"):
+                ml["page"] = max(0, num)
+                await query.answer()
+            elif 0 <= num < len(ml["models"]):
+                m = ml["models"][num]
+                if m in ml["picked"]:
+                    ml["picked"].remove(m)
+                    await query.answer(f"❌ {m} bad dilam")
+                else:
+                    ml["picked"].append(m)
+                    await query.answer(f"✅ {m} add holo")
+            else:
+                await query.answer()
+                return
+            await show(models_picker_text(ml), models_picker_keyboard(ml))
+            return
         p = find_provider(ml["pid"]) if ml and ml.get("scope") == "p" else None
         if not p:
             await query.answer("List purono hoye geche - abar 📥 chapo", show_alert=True)
@@ -3232,10 +3957,11 @@ async def provider_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data.startswith("p_add:"):
         preset = data.split(":", 1)[1]
         await query.answer()
-        if preset == "custom":
-            context.user_data["setup"] = {"step": "name", "preset": "custom", "data": {}}
+        if preset in CUSTOM_PRESETS:
+            context.user_data["setup"] = {"step": "name", "preset": preset, "data": {}}
+            kind_label = "Anthropic-compatible (/v1/messages)" if preset == "anthropic_custom" else "OpenAI-compatible"
             await send_ephemeral(context, query.message.chat_id, query.message.reply_text(
-                "Custom API (OpenAI-compatible)\n\nProvider er ekta naam pathao (jemon: MyAPI).\n/cancel diye bondho korte paro.",
+                f"Custom API ({kind_label})\n\nProvider er ekta naam pathao (jemon: MyAPI).\n/cancel diye bondho korte paro.",
                 reply_markup=back_markup("p_menu")
             ))
         elif preset == "cloudflare":
@@ -3269,6 +3995,83 @@ async def settings_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data.pop("setup", None)
         await query.answer()
         await edit_panel(context, query, settings_text(), settings_keyboard())
+        return
+
+    if data == "s_tai":
+        await query.answer()
+        text_, markup_ = task_ai_panel()
+        await edit_panel(context, query, text_, markup_)
+        return
+
+    if data == "s_tai_clear":
+        cfg = load_settings()
+        cfg.pop("task_provider", None)
+        cfg.pop("task_model", None)
+        save_settings(cfg)
+        await query.answer("Task AI = same as chat ✅")
+        await edit_panel(context, query, settings_text(), settings_keyboard())
+        return
+
+    if data.startswith("s_tai_p:") or data.startswith("s_tai_m:") or data.startswith("s_tai_f:"):
+        parts = data.split(":")
+        p = find_provider(parts[1])
+        if not p:
+            await query.answer("Provider nai", show_alert=True)
+            return
+        cfg = load_settings()
+        if data.startswith("s_tai_m:"):
+            idx = int(parts[2])
+            cfg["task_provider"] = p["id"]
+            cfg["task_model"] = p["models"][idx] if 0 <= idx < len(p["models"]) else ""
+            save_settings(cfg)
+            await query.answer("Task AI set ✅")
+            await edit_panel(context, query, settings_text(), settings_keyboard())
+            return
+        if data.startswith("s_tai_f:"):
+            await query.answer("Model list anchi...")
+            ids, err = await asyncio.to_thread(fetch_models_for, p)
+            ids = filter_models(ids, "chat")
+            if err or not ids:
+                await send_ephemeral(context, query.message.chat_id, query.message.reply_text(
+                    f"⚠️ Model list ana gelo na: {err or 'list khali'}", reply_markup=back_markup("s_tai")))
+                return
+            cfg["task_provider"] = p["id"]
+            save_settings(cfg)
+            ml = {"scope": "s", "pid": p["id"], "kind": "task_model", "name": p["name"], "models": ids, "page": 0}
+            context.user_data["mlist"] = ml
+            await edit_panel(context, query, models_picker_text(ml), models_picker_keyboard(ml))
+            return
+        # s_tai_p: provider chosen -> choose its model
+        cfg["task_provider"] = p["id"]
+        cfg["task_model"] = ""
+        save_settings(cfg)
+        await query.answer()
+        rows = [[InlineKeyboardButton(m[:60], callback_data=f"s_tai_m:{p['id']}:{i}")] for i, m in enumerate(p["models"][:40])]
+        rows.append([InlineKeyboardButton("Auto (prothom model, fail hole porerta)", callback_data=f"s_tai_m:{p['id']}:-1")])
+        rows.append([InlineKeyboardButton("📥 Provider theke model list", callback_data=f"s_tai_f:{p['id']}")])
+        rows.append(nav_row("s_tai"))
+        await edit_panel(context, query, f"🤖 {p['name']} - task er jonno kon model?", InlineKeyboardMarkup(rows))
+        return
+
+    if data.startswith("s_page:") or data.startswith("s_pick:"):
+        ml = context.user_data.get("mlist")
+        if not ml or ml.get("scope") != "s":
+            await query.answer("List purono hoye geche - abar Task AI theke shuru koro", show_alert=True)
+            return
+        num = int(data.split(":", 1)[1])
+        if data.startswith("s_page:"):
+            ml["page"] = max(0, num)
+            await query.answer()
+        elif 0 <= num < len(ml["models"]):
+            cfg = load_settings()
+            cfg["task_provider"] = ml["pid"]
+            cfg["task_model"] = ml["models"][num]
+            save_settings(cfg)
+            await query.answer(f"✅ Task AI: {ml['models'][num]}")
+        else:
+            await query.answer()
+            return
+        await edit_panel(context, query, models_picker_text(ml), models_picker_keyboard(ml))
         return
 
     if data == "s_task":
@@ -3351,7 +4154,7 @@ async def settings_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if data == "s_reset":
-        keep = {k: v for k, v in load_settings().items() if k in ("image_providers", "image_active")}
+        keep = {k: v for k, v in load_settings().items() if k in ("image_providers", "image_active", "task_provider", "task_model", "tavily_key")}
         save_settings(keep)
         await query.answer("Reset ✅")
         await edit_panel(context, query, settings_text(), settings_keyboard())
@@ -3364,6 +4167,8 @@ async def settings_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
         labels = {
             "intro": "Notun intro message pathao.",
             "system_prompt": "Notun system prompt (AI er niyom/style) pathao.",
+            "tavily_key": "Tavily API key pathao (tavily.com te free). Bot nijei web search korle eta use hobe; "
+                          "na dile free DuckDuckGo use hobe. Muche felte - likho.",
         }
         await send_ephemeral(context, query.message.chat_id, query.message.reply_text(
             labels.get(field, "Notun value pathao.") + "\n/cancel diye bondho korte paro.",
@@ -3496,10 +4301,56 @@ async def daily_profile_buttons(update: Update, context: ContextTypes.DEFAULT_TY
     await query.answer()
 
 
+def model_step_markup():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("📥 Model list ano (provider theke)", callback_data="p_addfetch")],
+        nav_row("p_menu"),
+    ])
+
+
+async def finish_add_provider(context, chat_id, st, models):
+    """Creates the provider from the add-wizard data, tests it, makes it active."""
+    d, preset = st["data"], st["preset"]
+    base = PRESETS.get(preset) or {}
+    provider = {
+        "id": f"{preset}{int(time.time())}",
+        "name": d.get("name") or base.get("label", "Custom"),
+        "type": preset_type(preset),
+        "key": d["key"],
+        "url": resolve_url(d.get("url") or base.get("url", ""), d.get("account_id")),
+        "models": models,
+        "timeout": 25,
+        "web_search_mode": "off", "web_search_params": {},
+        "thinking_mode": "off", "thinking_params": {},
+        "vision": True, "vision_models": [],
+    }
+    context.user_data.pop("setup", None)
+    context.user_data.pop("mlist", None)
+
+    await send_ephemeral(context, chat_id, context.bot.send_message(
+        chat_id=chat_id, text="Testing... ⏳", reply_markup=back_markup("p_menu")))
+    ok, info = await asyncio.to_thread(test_provider, provider)
+
+    API_PROVIDERS.append(provider)
+    ACTIVE_PROVIDER["id"] = provider["id"]
+    save_providers()
+
+    if ok:
+        msg = f"✅ {provider['name']} add hoyeche ar active kora hoyeche. Test OK."
+    else:
+        msg = (f"⚠️ {provider['name']} add hoyeche kintu test fail: {info}\n"
+               f"Key/model/URL thik ache kina dekho. Dorkar hole delete kore abar add koro.")
+    await send_persist(context, chat_id, context.bot.send_message(
+        chat_id=chat_id, text=msg, reply_markup=providers_keyboard()))
+
+
 async def setup_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Owner's private chat with the bot: collects API details step by step."""
     st = context.user_data.get("setup")
-    if not st or not update.message or not update.message.text:
+    if not update.message or not update.message.text:
+        return
+    if not st:
+        await owner_chat(update, context)      # plain text in the bot = chat with the AI
         return
 
     text = update.message.text.strip()
@@ -3701,8 +4552,14 @@ async def setup_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif field == "vision_models":
             value = [] if text.strip() in ("-", "off", "default") else [m.strip() for m in text.split(",") if m.strip()]
         elif field in ("web_search_params", "thinking_params"):
-            if text.strip().lower() == "off":
+            low = text.strip().lower()
+            kind = field[:-len("_params")]
+            if low == "off":
                 value = {}
+            elif low in ("default", "auto", "native"):
+                value = default_params_for(p, kind)
+            elif low in ("client", "bot", "prompt"):
+                value = {CLIENT_WS: True} if kind == "web_search" else {PROMPT_TH: True}
             else:
                 try:
                     value = json.loads(text)
@@ -3722,7 +4579,7 @@ async def setup_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 ))
                 context.user_data["setup"] = st
                 return
-            value = normalize_chat_url(text)
+            value = normalize_chat_url(text, provider_type(p))
         else:
             value = text[:30] if field == "name" else text
 
@@ -3766,7 +4623,7 @@ async def setup_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "URL ta http:// ba https:// diye shuru hote hobe. Abar pathao.", reply_markup=back_markup("p_menu")
             ))
             return
-        d["url"] = normalize_chat_url(text)
+        d["url"] = normalize_chat_url(text, preset_type(preset))
         st["step"] = "key"
         await send_ephemeral(context, update.effective_chat.id, update.message.reply_text(
             f"✅ URL: {d['url']}\n\nEkhon API key pathao. (Ami delete kore dibo.)", reply_markup=back_markup("p_menu")
@@ -3776,52 +4633,28 @@ async def setup_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if step == "key":
         d["key"] = text
         st["step"] = "model"
-        if preset == "custom":
+        if preset in CUSTOM_PRESETS:
             hint = "Model er naam pathao (ekadhik hole comma diye alada koro)."
         else:
             hint = (f"Model er naam pathao, ba default use korte `default` likho.\n"
                     f"Default: {PRESETS[preset]['model']}")
+        hint += "\n\nAthoba niche 📥 chepe provider theke model list anao, tap kore baachai koro."
         await send_ephemeral(context, update.effective_chat.id, update.message.reply_text(
-            hint.replace("`", ""), reply_markup=back_markup("p_menu")
+            hint.replace("`", ""), reply_markup=model_step_markup()
         ))
         return
 
     if step == "model":
-        if preset != "custom" and text.lower() == "default":
+        if preset not in CUSTOM_PRESETS and text.lower() == "default":
             models = [PRESETS[preset]["model"]]
         else:
             models = [m.strip() for m in text.split(",") if m.strip()]
         if not models:
             await send_ephemeral(context, update.effective_chat.id, update.message.reply_text(
-                "Model naam dao.", reply_markup=back_markup("p_menu")
+                "Model naam dao.", reply_markup=model_step_markup()
             ))
             return
-
-        provider = {
-            "id": f"{preset}{int(time.time())}",
-            "name": d.get("name") or PRESETS[preset]["label"],
-            "key": d["key"],
-            "url": resolve_url(d.get("url") or PRESETS[preset]["url"], d.get("account_id")),
-            "models": models,
-            "timeout": 25,
-        }
-        context.user_data.pop("setup", None)
-
-        await send_ephemeral(context, update.effective_chat.id, update.message.reply_text(
-            "Testing... ⏳", reply_markup=back_markup("p_menu")
-        ))
-        ok, info = await asyncio.to_thread(test_provider, provider)
-
-        API_PROVIDERS.append(provider)
-        ACTIVE_PROVIDER["id"] = provider["id"]
-        save_providers()
-
-        if ok:
-            msg = f"✅ {provider['name']} add hoyeche ar active kora hoyeche. Test OK."
-        else:
-            msg = (f"⚠️ {provider['name']} add hoyeche kintu test fail: {info}\n"
-                   f"Key/model/URL thik ache kina dekho. Dorkar hole delete kore abar add koro.")
-        await send_persist(context, update.effective_chat.id, update.message.reply_text(msg, reply_markup=providers_keyboard()))
+        await finish_add_provider(context, update.effective_chat.id, st, models)
         return
 
 
@@ -4598,7 +5431,7 @@ async def handle_business_message(
         task_wait_msg = None
         if will_run_task_mode(user_text):
             try:
-                active_model = (ordered_providers()[0]["models"][0]) if ordered_providers() else "AI"
+                active_model = task_display_model()
                 task_wait_msg = await context.bot.send_message(
                     chat_id=chat_id,
                     text=f"⌛ Please wait, {active_model} is working on your task. "
@@ -4731,6 +5564,742 @@ If the meaning is unclear, give a friendly reaction.
 
 
 # ============================================================
+# OWNER CHAT - talk to the AI directly inside the bot
+#  * normal chat, image generation, tasks/scripts, photo look/edit
+#    (same features customers get through Business DMs)
+#  * every AI answer has a "📤 Send to user" button; /send @username text
+#    sends your own text. Targets: @username or numeric ID.
+#  * Contacts are learned automatically from everybody who messages the bot
+#    or your Business account (Telegram cannot look a username up by itself).
+# ============================================================
+
+OWNER_HIST_KEY = "owner_chat"
+OWNER_OUTS_MAX = 8
+CONTACTS_FILE = Path(__file__).with_name("contacts.json")
+_contacts = {}
+_contacts_saved_at = [0.0]
+
+
+def load_contacts():
+    global _contacts
+    try:
+        data = json.loads(CONTACTS_FILE.read_text(encoding="utf-8"))
+        _contacts = data if isinstance(data, dict) else {}
+    except Exception:
+        _contacts = {}
+
+
+def save_contacts():
+    try:
+        tmp = CONTACTS_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(_contacts, ensure_ascii=False, indent=1), encoding="utf-8")
+        tmp.replace(CONTACTS_FILE)
+        _contacts_saved_at[0] = time.time()
+    except Exception as e:
+        print("contacts save error:", type(e).__name__)
+
+
+load_contacts()
+
+
+def remember_contact(user, chat_id=None, business_connection_id=None, direct=False):
+    if not user or getattr(user, "is_bot", False) or user.id == MY_USER_ID:
+        return
+    c = _contacts.setdefault(str(user.id), {"id": user.id})
+    before = json.dumps(c, sort_keys=True)
+    c["username"] = user.username or c.get("username") or ""
+    c["name"] = " ".join(x for x in (user.first_name, user.last_name) if x) or c.get("name", "")
+    if business_connection_id:
+        c["bc"] = business_connection_id
+        c["chat_id"] = chat_id or user.id
+    if direct:
+        c["direct"] = True
+    changed = json.dumps(c, sort_keys=True) != before
+    c["last"] = int(time.time())
+    if changed or time.time() - _contacts_saved_at[0] > 300:
+        save_contacts()
+
+
+async def track_contact(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """group=-2: learns who writes to the bot / your Business account. Never replies."""
+    try:
+        bm = update.business_message
+        if bm and bm.from_user:
+            remember_contact(bm.from_user, bm.chat.id, bm.business_connection_id)
+        m = update.message
+        if m and m.from_user and m.chat.type == "private":
+            remember_contact(m.from_user, m.chat.id, direct=True)
+    except Exception as e:
+        print("track_contact error:", type(e).__name__)
+
+
+def contact_label(c):
+    uname = f"@{c['username']}" if c.get("username") else ""
+    return " ".join(x for x in (c.get("name"), uname, f"[{c['id']}]") if x)
+
+
+def recent_contacts(n=6):
+    return sorted(_contacts.values(), key=lambda c: c.get("last", 0), reverse=True)[:n]
+
+
+def _looks_like_target(text):
+    t = (text or "").strip()
+    return bool(re.fullmatch(r"(?:https?://t\.me/|@)?[A-Za-z0-9_]{4,32}", t) or re.fullmatch(r"-?\d{5,15}", t))
+
+
+def find_contact(ref):
+    ref = (ref or "").strip()
+    ref = re.sub(r"^https?://t\.me/", "", ref)
+    if not ref:
+        return None
+    if ref.lower() in ("last", "latest", "shesh", "recent"):      # the person who DMed you most recently
+        rc = [c for c in recent_contacts(50) if c.get("bc")] or recent_contacts(1)
+        return rc[0] if rc else None
+    if re.fullmatch(r"-?\d{5,15}", ref):
+        return _contacts.get(ref) or {"id": int(ref)}
+    uname = ref.lstrip("@").lower()
+    for c in _contacts.values():
+        if (c.get("username") or "").lower() == uname:
+            return c
+    hits = [c for c in _contacts.values() if (c.get("name") or "").lower() == ref.lower()]
+    return hits[0] if len(hits) == 1 else None
+
+
+async def resolve_contact(context, ref):
+    c = find_contact(ref)
+    if c:
+        return c
+    uname = re.sub(r"^https?://t\.me/", "", (ref or "").strip()).lstrip("@")
+    if re.fullmatch(r"[A-Za-z0-9_]{4,32}", uname):
+        try:                                           # works only if Telegram lets the bot see that user
+            ch = await context.bot.get_chat("@" + uname)
+            if getattr(ch, "type", "") == "private":
+                return {"id": ch.id, "username": uname, "name": getattr(ch, "first_name", "") or ""}
+        except Exception:
+            pass
+    return None
+
+
+async def send_formatted(bot, chat_id, text, business_connection_id=None, reply_markup=None):
+    """HTML-formatted send (code blocks, files) with a plain-text fallback.
+    The inline keyboard goes on the last message. Returns the last sent message."""
+    last = None
+    try:
+        messages, files = build_messages(text)
+        for i, m in enumerate(messages):
+            is_last = i == len(messages) - 1 and not files
+            last = await bot.send_message(
+                chat_id=chat_id, text=m, parse_mode="HTML",
+                business_connection_id=business_connection_id,
+                reply_markup=reply_markup if is_last else None)
+            await asyncio.sleep(0.12)
+        for j, (name, code) in enumerate(files):
+            last = await bot.send_document(
+                chat_id=chat_id, document=code.encode("utf-8"), filename=name,
+                business_connection_id=business_connection_id,
+                reply_markup=reply_markup if j == len(files) - 1 else None)
+            await asyncio.sleep(0.12)
+        if last is not None:
+            return last
+    except Exception as e:
+        print("SEND ERROR (formatted):", str(e)[:120])
+        if last is not None:
+            return last
+    chunks = split_message(text)
+    for i, chunk in enumerate(chunks):
+        last = await bot.send_message(
+            chat_id=chat_id, text=chunk, business_connection_id=business_connection_id,
+            reply_markup=reply_markup if i == len(chunks) - 1 else None)
+        await asyncio.sleep(0.12)
+    return last
+
+
+async def send_to_contact(context, contact, out):
+    """out = {"kind": "text", "text": ...} or {"kind": "photo", "bytes": ...}.
+    Tries your own account (Business) first if that chat is known, then the bot itself.
+    -> (ok, how or error)"""
+    uid = contact["id"]
+    routes = []
+    if contact.get("bc"):
+        routes.append(("tomar account theke (Business)", contact["bc"], contact.get("chat_id") or uid))
+    routes.append(("bot theke", None, uid))
+    gbc = get_business_connection_id()
+    if gbc and gbc != contact.get("bc"):
+        routes.append(("tomar account theke (Business)", gbc, uid))
+    err = ""
+    for label, conn, chat_id in routes:
+        try:
+            if out["kind"] == "doc":
+                if conn:
+                    mark_ai_message(chat_id, "[file]")
+                await context.bot.send_document(chat_id=chat_id, document=out["bytes"], filename=out["filename"],
+                                                caption=out.get("caption") or None,
+                                                business_connection_id=conn)
+            elif out["kind"] == "photo":
+                if conn:
+                    mark_ai_message(chat_id, "[image]")
+                await context.bot.send_photo(chat_id=chat_id, photo=out["bytes"],
+                                             caption=out.get("caption") or None,
+                                             business_connection_id=conn)
+            else:
+                if conn:
+                    mark_ai_message(chat_id, out["text"])
+                await send_formatted(context.bot, chat_id, out["text"], business_connection_id=conn)
+            return True, label
+        except Exception as e:
+            err = f"{type(e).__name__}: {str(e)[:120]}"
+            print("SEND TO CONTACT ERROR:", label, err)
+    return False, err
+
+
+NOT_REACHABLE_HINT = (
+    "Telegram bot nijer theke kauke prothom message pathate pare na. Oi user ke bot e ekbar "
+    "/start (ba kono message) dite bolo, ba tomar Business chat e tar sathe kotha thakte hobe."
+)
+
+
+async def deliver_to(context, chat_id, out, target_text):
+    """Resolves target_text (@username / ID) and sends `out`. -> True if it was a send attempt."""
+    contact = await resolve_contact(context, target_text)
+    if not contact:
+        link = ""
+        try:
+            link = f"https://t.me/{(await context.bot.get_me()).username}"
+        except Exception:
+            pass
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text=(f"❌ {target_text[:40]} ke chini na - Telegram username diye bot kauke khuje pay na, "
+                  "shudhu tader chine jara ei bot e ba tomar Business chat e kokhono message diyeche.\n\n"
+                  "Ki korte paro:\n"
+                  f"1) Oke ei bot e ekta message dite bolo{(': ' + link) if link else ''} - tarpor ar‑ekbar @username diye pathao\n"
+                  "2) Ba oke tomar Business chat e message dite bolo\n"
+                  "3) Ba tar numeric ID ekhon-i pathao (ami wait korchi). Sathe /contacts dekho.").replace("ar‑ekbar", "abar"))
+        return False
+    ok, info = await send_to_contact(context, contact, out)
+    if ok:
+        preview = f"\n\n“{out['text'][:300]}”" if out.get("kind") == "text" else ""
+        await context.bot.send_message(chat_id=chat_id, text=f"✅ {contact_label(contact)} ke pathano hoyeche ({info}). Notun message hishebe gese, forward na.{preview}")
+    else:
+        await context.bot.send_message(chat_id=chat_id, text=f"⚠️ Pathano gelo na: {info}\n\n{NOT_REACHABLE_HINT}")
+    return True
+
+
+# ---------- the AI answers kept so the 📤 button can send them ----------
+def new_out(context, out):
+    oid = int(time.time() * 1000) % 1_000_000_000
+    outs = context.user_data.setdefault("outs", {})
+    outs[oid] = out
+    while len(outs) > OWNER_OUTS_MAX:
+        outs.pop(next(iter(outs)))
+    return oid
+
+
+def send_button(oid):
+    return InlineKeyboardMarkup([[InlineKeyboardButton("📤 Onno user ke pathao", callback_data=f"o_send:{oid}")]])
+
+
+async def owner_reply_text(context, chat_id, reply):
+    oid = new_out(context, {"kind": "text", "text": reply})
+    await send_formatted(context.bot, chat_id, reply, reply_markup=send_button(oid))
+
+
+async def _delete_quiet(context, chat_id, msg):
+    if msg:
+        try:
+            await context.bot.delete_message(chat_id=chat_id, message_id=msg.message_id)
+        except Exception:
+            pass
+
+
+async def owner_send_photo(context, chat_id, img_bytes):
+    oid = new_out(context, {"kind": "photo", "bytes": img_bytes})
+    sent = await context.bot.send_photo(chat_id=chat_id, photo=img_bytes, reply_markup=send_button(oid))
+    remember_recent_image(chat_id, get_image_file_ref(sent))
+    return sent
+
+
+async def owner_generate_image(context, message, text):
+    chat_id = message.chat_id
+    print(">>> OWNER IMAGE REQUEST")
+    wait = None
+    try:
+        wait = await context.bot.send_message(
+            chat_id=chat_id,
+            text=f"⌛ Please wait, {img_ordered()[0]['model']} is generating your image. It will take 1-3 minutes ⌨️")
+    except Exception:
+        pass
+    try:
+        img, err = await run_with_chat_action(context, chat_id, None, "upload_photo",
+                                              asyncio.to_thread(generate_image, text))
+    except Exception as e:
+        img, err = None, type(e).__name__
+    await _delete_quiet(context, chat_id, wait)
+    add_history(OWNER_HIST_KEY, "user", text)
+    if img:
+        await owner_send_photo(context, chat_id, img)
+        add_history(OWNER_HIST_KEY, "assistant", "[I sent the requested image]")
+    else:
+        await context.bot.send_message(chat_id=chat_id, text=f"⚠️ Chobi banano gelo na: {err}")
+
+
+async def owner_respond_to_image(context, message, ref, text):
+    chat_id = message.chat_id
+    try:
+        data, mime = await fetch_image(context, ref)
+    except Exception as e:
+        print("PHOTO DOWNLOAD ERROR:", type(e).__name__)
+        await context.bot.send_message(chat_id=chat_id, text=IMAGE_FAIL_TEXT)
+        return
+    if (is_edit_instruction(text) or is_image_request(text)) and img_ordered():
+        p = img_ordered()[0]
+        label = p["model"] if p.get("type") == "gemini" else edit_model_for(p)
+        wait = None
+        try:
+            wait = await context.bot.send_message(
+                chat_id=chat_id, text=f"⌛ Please wait, {label} is editing your image. It will take 1-3 minutes ⌨️")
+        except Exception:
+            pass
+        try:
+            out, err = await run_with_chat_action(context, chat_id, None, "upload_photo",
+                                                  asyncio.to_thread(edit_image, text, data, mime))
+        except Exception as e:
+            out, err = None, type(e).__name__
+        await _delete_quiet(context, chat_id, wait)
+        add_history(OWNER_HIST_KEY, "user", f"[Image] {text}")
+        if out:
+            await owner_send_photo(context, chat_id, out)
+            add_history(OWNER_HIST_KEY, "assistant", "[I sent the edited image]")
+        else:
+            await context.bot.send_message(chat_id=chat_id, text=f"⚠️ Chobi edit korte parlam na: {err}")
+        return
+    reply = await run_with_chat_action(context, chat_id, None, "typing",
+                                       asyncio.to_thread(ask_xkiro, OWNER_HIST_KEY, text, (data, mime), True))
+    await owner_reply_text(context, chat_id, reply)
+
+
+async def owner_text_about_image(context, message, text):
+    """Reply to a photo / 'make it ...' right after a photo. True = handled."""
+    chat_id = message.chat_id
+    ref, kind = None, None
+    replied = getattr(message, "reply_to_message", None)
+    if replied:
+        ref, kind = get_image_file_ref(replied), "reply"
+    if not ref:
+        recent = get_recent_image(chat_id)
+        if recent and len(text) <= 250 and is_edit_instruction(text) and refers_to_image(text):
+            ref, kind = recent, "recent"
+    if not ref:
+        return False
+    wants_edit = is_edit_instruction(text) or is_image_request(text)
+    if kind == "reply" and not wants_edit and not (refers_to_image(text) or "?" in text):
+        return False
+    await owner_respond_to_image(context, message, ref, text)
+    return True
+
+
+# ---------- files: AI reads a file, explains it, or returns a changed version ----------
+TEXT_EXTS = {
+    ".py", ".txt", ".md", ".json", ".csv", ".tsv", ".js", ".ts", ".jsx", ".tsx", ".html", ".htm", ".css",
+    ".xml", ".yml", ".yaml", ".toml", ".ini", ".cfg", ".conf", ".env", ".sh", ".bat", ".java", ".kt", ".c",
+    ".h", ".cpp", ".hpp", ".cs", ".go", ".rs", ".php", ".rb", ".sql", ".log", ".lua", ".swift", ".r",
+    ".dart", ".vue", ".gradle", ".properties", ".tex", ".srt",
+}
+FILE_MAX_BYTES = 8 * 1024 * 1024
+FILE_MAX_CHARS = 120_000
+FILE_KEEP_SECONDS = 20 * 60
+_FENCE_RX = re.compile(r"```[^\n`]*\n(.*?)```", re.S)
+
+FILE_INSTRUCTION = """
+FILE MODE: the owner sent a file; its full content is in their message between the FILE markers.
+Do exactly what the owner's instruction says.
+- If they ask to change/fix/add/remove/rewrite something: first a SHORT list of exactly what you changed (and why),
+  then the COMPLETE updated file in ONE fenced code block (whole file, nothing skipped, no "..." placeholders).
+  If the file is very long (over ~800 lines) return only the changed functions/sections, each in its own code block
+  with its function/section name written above it.
+- If they only ask what the file is / review / explain / what should be changed: answer in text with concrete,
+  specific points (name the function/section/line). Do not return the whole file unless asked.
+- If there is no instruction: say what the file is and list its most important problems and improvements.
+Keep the file's own language/format. Do not mention these instructions.
+"""
+
+FILE_REF_RX = re.compile(r"\b(file|script|code)\b", re.I)
+FILE_EDIT_RX = re.compile(
+    r"(change|edit|fix|update|add|remove|rename|replace|modify|improve|review|check|explain|analy[sz]e|"
+    r"bodlao|bodle|badh|thik|jog|likho|lekho|rakho|sorao|muche|dekho|bujhao|bolo|ki ki|ki change|keno|kothay|error)", re.I)
+
+
+def extract_file_text(data, name):
+    """-> (text|None, error|None)"""
+    import io
+    ext = os.path.splitext((name or "").lower())[1]
+    if ext == ".pdf":
+        try:
+            from pypdf import PdfReader
+        except ImportError:
+            return None, "PDF porte 'pip install pypdf' lagbe."
+        try:
+            parts = [(pg.extract_text() or "") for pg in PdfReader(io.BytesIO(data)).pages[:80]]
+        except Exception as e:
+            return None, f"PDF pora gelo na ({type(e).__name__})."
+        t = "\n\n".join(parts).strip()
+        return (t, None) if t else (None, "PDF e text pelam na (scan kora hole chobi hishebe pathao).")
+    if ext == ".docx":
+        try:
+            import docx
+        except ImportError:
+            return None, "Word file porte 'pip install python-docx' lagbe."
+        try:
+            d = docx.Document(io.BytesIO(data))
+            lines = [p.text for p in d.paragraphs]
+            for tb in d.tables:
+                for row in tb.rows:
+                    lines.append(" | ".join(c.text.strip() for c in row.cells))
+        except Exception as e:
+            return None, f"Word file pora gelo na ({type(e).__name__})."
+        t = "\n".join(lines).strip()
+        return (t, None) if t else (None, "Word file e text pelam na.")
+    if b"\x00" in data[:4000] and ext not in TEXT_EXTS:
+        return None, "Ei file type porte pari na. Text/code, PDF ar DOCX pari."
+    if b"\x00" in data[:4000]:
+        return None, "Binary file - porte parlam na."
+    return data.decode("utf-8", errors="replace"), None
+
+
+async def load_document(context, doc):
+    """-> (name, text|None, error|None)"""
+    name = doc.file_name or "file.txt"
+    if doc.file_size and doc.file_size > FILE_MAX_BYTES:
+        return name, None, "File onek boro (max 8 MB)."
+    try:
+        f = await context.bot.get_file(doc.file_id)
+        data = bytes(await f.download_as_bytearray())
+    except Exception as e:
+        print("FILE DOWNLOAD ERROR:", type(e).__name__)
+        return name, None, "File download kora gelo na."
+    text, err = extract_file_text(data, name)
+    return name, text, err
+
+
+def split_edited_file(reply, original_text):
+    """If the reply holds the whole changed file in one code block ->
+    (summary_without_block, file_text) else (reply, None)."""
+    blocks = list(_FENCE_RX.finditer(reply or ""))
+    if not blocks:
+        return reply, None
+    big = max(blocks, key=lambda m: len(m.group(1)))
+    if len(big.group(1)) < max(200, 0.6 * len(original_text)):
+        return reply, None
+    summary = (reply[:big.start()] + reply[big.end():]).strip()
+    return summary, big.group(1).rstrip("\n") + "\n"
+
+
+async def owner_file_task(context, chat_id, name, text, instruction):
+    instruction = (instruction or "").strip() or "Ei file ta ki, ar ki ki change/fix korle bhalo hobe seta bolo."
+    clipped = text[:FILE_MAX_CHARS]
+    note = "\n[... file ta boro, shesh ongsho kete deya hoyeche ...]" if len(text) > FILE_MAX_CHARS else ""
+    prompt = (f"FILE NAME: {name}\n=====FILE START=====\n{clipped}{note}\n=====FILE END=====\n\n"
+              f"OWNER INSTRUCTION: {instruction}")
+    wait = None
+    try:
+        wait = await context.bot.send_message(
+            chat_id=chat_id,
+            text=f"⌛ Please wait, {task_display_model()} is reading your file. It will take 1-3 minutes ⌨️")
+    except Exception:
+        pass
+    try:
+        reply = await run_with_chat_action(
+            context, chat_id, None, "typing",
+            asyncio.to_thread(ask_xkiro, OWNER_HIST_KEY, prompt, None, True,
+                              history_text=f"[File: {name}] {instruction}",
+                              lang_text=instruction, file_mode=True))
+    finally:
+        await _delete_quiet(context, chat_id, wait)
+    summary, new_text = split_edited_file(reply, clipped)
+    if new_text is None:
+        await owner_reply_text(context, chat_id, reply)
+        return
+    base, ext = os.path.splitext(name)
+    out = {"kind": "doc", "bytes": new_text.encode("utf-8"), "filename": f"{base}_edited{ext}",
+           "caption": ""}
+    oid = new_out(context, out)
+    if summary:
+        await send_formatted(context.bot, chat_id, summary)
+    await context.bot.send_document(
+        chat_id=chat_id, document=out["bytes"], filename=out["filename"],
+        caption="✅ Change kora file", reply_markup=send_button(oid))
+    context.user_data["last_file"] = {"name": out["filename"], "text": new_text, "ts": time.time()}
+
+
+async def owner_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    message = update.message
+    doc = message.document if message else None
+    if not doc:
+        return
+    name, text, err = await load_document(context, doc)
+    if text is None:
+        await message.reply_text(f"⚠️ {err}")
+        return
+    context.user_data["last_file"] = {"name": name, "text": text, "ts": time.time()}
+    await owner_file_task(context, message.chat_id, name, text, message.caption or "")
+
+
+# ---------- natural-language sending: "last ke pathao: ...", "@rahim ke bolo je ..." ----------
+# Always a NEW message (send_message/send_photo/send_document) - never a forward.
+LAST_WORDS = ("last", "latest", "shesh")
+_TGT = r"(@[A-Za-z0-9_]{4,32}|-?\d{5,15}|[A-Za-z][\w.]{1,30})"
+_SEND_RX = [
+    (re.compile(rf"^(?:send|pathao|pathiye\s+dao|message)\s+(?:to\s+)?{_TGT}\s*[:\-–]\s*(.+)$", re.I | re.S), False),
+    (re.compile(rf"^{_TGT}\s+(?:ke|k|ko)\s+(?:pathao|pathiye\s+dao|send\s+koro|send)\s*[:\-–]\s*(.+)$", re.I | re.S), False),
+    (re.compile(rf"^{_TGT}\s+(?:ke|k|ko)\s+(?:bolo|likho|janao|jani(?:ye)?\s+dao)\s+(?:je\s+)?(.+)$", re.I | re.S), True),
+    (re.compile(rf"^(?:tell|text)\s+{_TGT}\s+(?:that\s+)?(.+)$", re.I | re.S), True),
+]
+_SEND_REPLY_RX = re.compile(
+    rf"^(?:send|pathao|pathiye\s+dao)\s+(?:to\s+)?{_TGT}\s*$|^{_TGT}\s+(?:ke|k|ko)\s+(?:pathao|pathiye\s+dao|send)\s*$",
+    re.I)
+
+
+def parse_send_command(text):
+    """-> (target, body|None, compose) or None. body None = send the replied-to message."""
+    t = (text or "").strip()
+    for rx, compose in _SEND_RX:
+        m = rx.match(t)
+        if m:
+            return m.group(1), m.group(2).strip(), compose
+    m = _SEND_REPLY_RX.match(t)
+    if m:
+        return (m.group(1) or m.group(2)), None, False
+    return None
+
+
+async def out_from_replied(context, r):
+    """Copies the content of the message the owner replied to (text / photo / file)."""
+    if r is None:
+        return None
+    if getattr(r, "text", None):
+        return {"kind": "text", "text": r.text}
+    ref = get_image_file_ref(r)
+    if ref:
+        data, _mime = await fetch_image(context, ref)
+        return {"kind": "photo", "bytes": data, "caption": getattr(r, "caption", "") or ""}
+    d = getattr(r, "document", None)
+    if d:
+        f = await context.bot.get_file(d.file_id)
+        return {"kind": "doc", "bytes": bytes(await f.download_as_bytearray()),
+                "filename": d.file_name or "file", "caption": getattr(r, "caption", "") or ""}
+    return None
+
+
+def draft_message(contact, body):
+    prompt = (f"Write ONE short message that I (the owner) will send to {contact.get('name') or 'this person'}. "
+              f"What I want to say: {body}\n"
+              "Rules: first person as me, same language/script as my words, natural and brief. "
+              "Output ONLY the message text - no quotes, no preamble.")
+    reply = ask_xkiro(OWNER_HIST_KEY, prompt, None, True, history_text=f"[Draft for {contact.get('name')}] {body}", lang_text=body)
+    return reply.strip().strip('"“”').strip()
+
+
+async def owner_send_natural(context, message, text):
+    """True = the message was a send command and has been handled."""
+    cmd = parse_send_command(text)
+    if not cmd:
+        return False
+    target, body, compose = cmd
+    chat_id = message.chat_id
+    explicit = target.startswith("@") or bool(re.fullmatch(r"-?\d{5,15}", target)) or target.lower() in LAST_WORDS
+    contact = find_contact(target)
+    if not contact and not explicit:
+        return False                                   # an ordinary sentence, not a send command
+
+    if body is None:                                   # "last ke pathao" as a reply to a message
+        out = await out_from_replied(context, getattr(message, "reply_to_message", None))
+        if not out:
+            if explicit:
+                await context.bot.send_message(chat_id=chat_id, text="Ja pathabe sheta ke reply kore likho, jemon: last ke pathao")
+                return True
+            return False
+        await deliver_to(context, chat_id, out, target)
+        return True
+
+    if compose and contact and str(contact.get("id")) in _contacts:
+        try:
+            draft = await run_with_chat_action(context, chat_id, None, "typing",
+                                               asyncio.to_thread(draft_message, contact, body))
+        except Exception as e:
+            print("DRAFT ERROR:", type(e).__name__)
+            draft = body
+        out = {"kind": "text", "text": draft or body}
+        oid = new_out(context, out)
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton(f"✅ Pathao ({(contact.get('name') or contact.get('username') or contact['id'])})"[:60],
+                                  callback_data=f"o_to:{oid}:{contact['id']}")],
+            [InlineKeyboardButton("❌ Cancel", callback_data="o_cancel")],
+        ])
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text=f"✉️ {contact_label(contact)} ke ei message pathabo?\n\n{out['text']}\n\n"
+                 "(Nijer moto likhte chaile: @username ke pathao: tomar text)",
+            reply_markup=kb)
+        return True
+
+    await deliver_to(context, chat_id, {"kind": "text", "text": body}, target)
+    return True
+
+
+async def owner_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Owner's plain text in the bot's private chat (no setup in progress)."""
+    message = update.message
+    if not message or not message.text:
+        return
+    text = message.text.strip()
+    chat_id = message.chat_id
+
+    # waiting for "send to whom?"
+    pend = context.user_data.get("send_pending")
+    if pend:
+        if _looks_like_target(text):
+            context.user_data.pop("send_pending", None)
+            if await deliver_to(context, chat_id, pend, text) is False:
+                context.user_data["send_pending"] = pend      # let the next message be the ID
+            return
+        context.user_data.pop("send_pending", None)     # not a target -> normal chat
+
+    if await owner_send_natural(context, message, text):      # "last ke pathao: ..." -> new message, not a forward
+        return
+
+    # follow-up about a file: reply to the file message, or "file e X change koro" within 20 min
+    replied = getattr(message, "reply_to_message", None)
+    rdoc = getattr(replied, "document", None) if replied else None
+    if rdoc and not (rdoc.mime_type or "").startswith("image/"):
+        name, ftext, err = await load_document(context, rdoc)
+        if ftext is None:
+            await message.reply_text(f"⚠️ {err}")
+            return
+        context.user_data["last_file"] = {"name": name, "text": ftext, "ts": time.time()}
+        await owner_file_task(context, chat_id, name, ftext, text)
+        return
+    lf = context.user_data.get("last_file")
+    if lf and time.time() - lf["ts"] < FILE_KEEP_SECONDS and len(text) < 800 \
+            and FILE_REF_RX.search(text) and FILE_EDIT_RX.search(text):
+        await owner_file_task(context, chat_id, lf["name"], lf["text"], text)
+        return
+
+    if await owner_text_about_image(context, message, text):
+        return
+
+    if img_ordered() and is_image_request(text):
+        await owner_generate_image(context, message, text)
+        return
+
+    task_wait = None
+    if will_run_task_mode(text):
+        try:
+            task_wait = await context.bot.send_message(
+                chat_id=chat_id,
+                text=f"⌛ Please wait, {task_display_model()} is working on your task. It will take 1-3 minutes ⌨️")
+        except Exception:
+            pass
+    try:
+        reply = await run_with_chat_action(context, chat_id, None, "typing",
+                                           asyncio.to_thread(ask_xkiro, OWNER_HIST_KEY, text, None, True))
+    finally:
+        await _delete_quiet(context, chat_id, task_wait)
+    await owner_reply_text(context, chat_id, reply)
+
+
+async def owner_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    message = update.message
+    ref = get_image_file_ref(message)
+    if not message or not ref:
+        return
+    if message.media_group_id and not first_in_media_group(message.media_group_id):
+        return
+    remember_recent_image(message.chat_id, ref)
+    await owner_respond_to_image(context, message, ref, (message.caption or "").strip())
+
+
+async def send_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    message = update.message
+    if not user or user.id != MY_USER_ID or not message:
+        return
+    parts = (message.text or "").split(None, 2)
+    if len(parts) < 3:
+        await message.reply_text(
+            "Use: /send @username tomar message\nba: /send 123456789 tomar message\n\n"
+            "AI er answer pathate chaile answer er niche 📤 button chapo. Contact dekhte /contacts.")
+        return
+    await deliver_to(context, message.chat_id, {"kind": "text", "text": parts[2]}, parts[1])
+
+
+async def contacts_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    if not user or user.id != MY_USER_ID or not update.message:
+        return
+    cs = recent_contacts(25)
+    if not cs:
+        await update.message.reply_text("Ekhono kono contact nai. Keu bot e ba tomar Business chat e message dile eikhane jog hobe.")
+        return
+    lines = ["👥 Contacts (shesh message onujayi):\n"]
+    for c in cs:
+        how = ("💼" if c.get("bc") else "") + ("🤖" if c.get("direct") else "")
+        lines.append(f"{how} {contact_label(c)}")
+    lines.append("\n💼 = tomar account theke pathano jabe, 🤖 = bot theke jabe.\n/send @username message")
+    await update.message.reply_text("\n".join(lines)[:3900])
+
+
+async def owner_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not query or query.from_user.id != MY_USER_ID:
+        if query:
+            await query.answer("Not allowed", show_alert=True)
+        return
+    data = query.data or ""
+    outs = context.user_data.get("outs") or {}
+
+    if data.startswith("o_send:"):
+        oid = int(data.split(":", 1)[1])
+        out = outs.get(oid)
+        if not out:
+            await query.answer("Ei message ta purono - abar AI ke bolo", show_alert=True)
+            return
+        context.user_data["send_pending"] = out
+        rows = [[InlineKeyboardButton(contact_label(c)[:60], callback_data=f"o_to:{oid}:{c['id']}")]
+                for c in recent_contacts(6)]
+        rows.append([InlineKeyboardButton("❌ Cancel", callback_data="o_cancel")])
+        await query.answer()
+        await query.message.reply_text(
+            "📤 Kake pathabo?\n@username ba numeric ID likho, ba niche tap koro.\n(\"last\" likhle je shesh tomake DM korse take jabe.)",
+            reply_markup=InlineKeyboardMarkup(rows))
+        return
+
+    if data.startswith("o_to:"):
+        _, oid, uid = data.split(":", 2)
+        out, contact = outs.get(int(oid)), _contacts.get(uid)
+        if not out or not contact:
+            await query.answer("Purono ba contact nai", show_alert=True)
+            return
+        context.user_data.pop("send_pending", None)
+        await query.answer("Pathachchi...")
+        ok, info = await send_to_contact(context, contact, out)
+        txt = (f"✅ {contact_label(contact)} ke pathano hoyeche ({info})." if ok
+               else f"⚠️ Pathano gelo na: {info}\n\n{NOT_REACHABLE_HINT}")
+        try:
+            await query.message.edit_text(txt)
+        except Exception:
+            await query.message.reply_text(txt)
+        return
+
+    if data == "o_cancel":
+        context.user_data.pop("send_pending", None)
+        await query.answer("Cancelled")
+        await _delete_quiet(context, query.message.chat_id, query.message)
+        return
+
+    await query.answer()
+
+
+# ============================================================
 # MAIN
 # ============================================================
 
@@ -4839,14 +6408,35 @@ async def run_everything():
     app.add_handler(CallbackQueryHandler(daily_profile_buttons, pattern=r"^d_"))
     app.add_handler(CallbackQueryHandler(image_buttons, pattern=r"^i_"))
     app.add_handler(CommandHandler("settings", settings_command))
+    app.add_handler(CommandHandler("send", send_command))
+    app.add_handler(CommandHandler("taskai", taskai_command))
+    app.add_handler(CommandHandler("contacts", contacts_command))
+    app.add_handler(CallbackQueryHandler(owner_buttons, pattern=r"^o_"))
     # group=-1: runs independently, so it NEVER blocks the business-message
     # or setup_text handlers below (a bare TypeHandler with no filter would
     # otherwise match every single update and swallow it in the default group).
     app.add_handler(TypeHandler(Update, on_business_connection), group=-1)
+    app.add_handler(TypeHandler(Update, track_contact), group=-2)     # learns contacts, never replies
     app.add_handler(
         MessageHandler(
             filters.UpdateType.MESSAGE & filters.TEXT & ~filters.COMMAND & filters.User(MY_USER_ID),
             setup_text
+        )
+    )
+
+    # owner sends a file (code/text/PDF/DOCX) -> AI explains it or returns the changed file
+    app.add_handler(
+        MessageHandler(
+            filters.UpdateType.MESSAGE & filters.Document.ALL & ~filters.Document.IMAGE & filters.User(MY_USER_ID),
+            owner_document
+        )
+    )
+
+    # owner sends a photo to the bot -> AI looks at it / edits it
+    app.add_handler(
+        MessageHandler(
+            filters.UpdateType.MESSAGE & (filters.PHOTO | filters.Document.IMAGE) & filters.User(MY_USER_ID),
+            owner_photo
         )
     )
 
