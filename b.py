@@ -3027,8 +3027,8 @@ def is_recent_ai_message(chat_id):
 OWNER_HELP = (
     "\n\n💬 Ekhane jekono message likhle AI reply dibe (chat, chobi banano, task/script, photo dekha/edit).\n"
     "📄 File (code/text/PDF/DOCX) pathao + caption e bolo ki change korbe, AI bolbe ba change kore file ferot dibe.\n"
-    "📤 Pathate: AI answer er niche button, ba likho \"last ke pathao: text\" / \"@user ke bolo je ...\" / kono message e reply kore \"last ke pathao\" (notun message hishebe jay, forward na). /contacts\n"
-    "💼 Business chat er bhetor e (nijer chat e likho): .reply  .tr  .sum  .ask  .stop  .start  .auto  .manual  .help\n"
+    "📤 Pathate: likho \"last ke pathao: text\" / \"@user ke bolo je ...\" / kono message e reply kore \"last ke pathao\" (notun message hishebe jay, forward na). /contacts\n"
+    "💼 Business chat e command lagbe na: 'ai, oke bolo ...', message e reply kore 'ai eta @user ke pathao' / 'ai translate koro', 'stop' / 'ai start' (shob: 'ai help')\n"
     "🧰 Task er jonno alada AI: /taskai (ba provider er bhetor theke). /providers, /settings."
 )
 
@@ -5147,23 +5147,26 @@ async def on_business_connection(update: Update, context: ContextTypes.DEFAULT_T
 # ------------------------------------------------------------
 # Mode of one chat (saved in agent_chats.json):
 #   (not set)  follows the main switch: ONLINE = manual, OFFLINE = auto
-#   manual     reads and saves everything, never answers by itself, obeys your commands
+#   manual     = "AI off" in this chat: it reads and saves everything and never speaks by itself.
+#              It still answers whoever writes "ai, ..." (only that), and does what YOU tell it.
 #   auto       answers the other person by itself (the old offline behaviour)
-#   stopped    silent in the chat: still reads and saves everything, answers nobody (not even
-#              "translate this"), but you can still ask it things (.ask .sum .tr) - answers go to your DM
 #
-# In every mode the other person's abusive messages (gali / bad words) are deleted and a copy
-# is sent to your DM (per chat: .clean on/off, your own words: .badword add/del/list).
+# No commands needed - write to it in plain words inside the chat:
+#   "ai, oke bolo ami 5 tay asbo"            -> it writes that into the chat for you
+#   reply to a message + "ai eta @rahim ke pathao" / "ai translate koro" / "translate this"
+#   "stop" / "ai stop" (you OR the other person) -> AI off in this chat;  "ai start" / "ai auto"
+#   "ai gali filter off"                     -> switch the bad-word filter of this chat
+# Your instruction is removed from the chat again after it ran - that needs the bot's
+# "delete all messages" permission (Settings -> Business -> Chatbots). Answers meant only
+# for you (translations, summaries, questions) arrive in this bot's DM.
+# The old dot-commands (.reply .tr .stop ...) still work if you ever want them.
 #
-# You type the commands inside the chat itself, they start with a dot
-# (.reply  .tr  .sum  .ask  .stop  .start  .manual  .auto  .status  .help).
-# The bot deletes the command again - that needs "Delete messages" in
-# Telegram Settings -> Business -> Chatbots. Answers meant only for you
-# (translations, summaries, questions) arrive in this bot's DM.
+# Gali / bad words (either of you) are deleted in every mode and a copy goes to your DM:
+# a word list first, then the AI as a second judge (AI_PROFANITY_CHECK).
 # ============================================================
 
 AGENT_FILE = Path(__file__).with_name("agent_chats.json")
-AGENT_MODES = ("auto", "manual", "stopped")
+AGENT_MODES = ("auto", "manual")
 AGENT_LOG_TURNS = 80            # messages kept per chat
 AGENT_MAX_CHATS = 300
 AGENT_TEXT_LIMIT = 1500         # characters kept per message
@@ -5235,22 +5238,18 @@ You are talking to the owner, not to the other person. No preamble.
 """
 
 AGENT_HELP = (
-    "🤖 Chat agent - kono chat er bhetor e likho (bot oita nijei muche dey):\n\n"
-    ".reply - ei chat e AI reply pathabe\n"
-    ".reply kotha - tumi ja bolcho oita onujayi (jemon: .reply bolo kal 5 tay asbo)\n"
-    ".tr - last message translate, tomar DM e (kono message e reply kore likhle sheta)\n"
-    ".tr bangla / english / hindi ... - kon bhashay\n"
-    ".tr here - translation chat e dekhabe\n"
-    ".sum - chat er summary, DM e\n"
-    ".ask prosno - ei chat niye prosno, DM e uttor\n"
-    ".stop - ei chat e AI kono reply dibe na (keu kichu bollew na), kintu shob porbe; tumi .ask/.sum/.tr (DM e) chalate parbe\n"
-    ".start - default e fire (ONLINE = manual, OFFLINE = auto)\n"
-    ".manual - AI shudhu porbe, command chara chup\n"
-    ".auto - AI nijei reply dibe\n"
-    ".status - ei chat er mode\n"
-    ".clean on/off - gali/bad word dile message muche dey (shob mode e), tomar DM e copy ashe\n"
-    ".badword add/del/list - nijer bad word jog/bad\n\n"
-    "Keu kono message e reply kore \"translate this\" likhle AI oi chat e translate kore dey (stopped chat e na)."
+    "🤖 Command lagbe na - chat er bhetor e shadharon bhabe likho (ami oita muche dibo):\n\n"
+    "• ai, oke bolo ami 5 tay asbo - AI ei chat e ota likhe pathabe\n"
+    "• kono message e reply kore: ai translate koro (ba: translate this) - translate, tomar DM e. "
+    "Chat e dekhate: ai translate koro ekhane\n"
+    "• kono message e reply kore: ai eta @rahim ke pathao - oi message onno jon ke jabe (naam na dile jiggesh korbe)\n"
+    "• ai summary dao / ai se ki chaichhe? - uttor tomar DM e\n"
+    "• stop ba ai stop ba ai off - ei chat e AI OFF (tumi ba oi manush bollei hoy). Shob porbe, nijer theke kichu bolbe na; "
+    "keu 'ai ...' likhle shudhu tar uttor dibe\n"
+    "• ai start / ai on - default e fire; ai auto - nijei reply dibe\n"
+    "• gali / bad word dile message muche jabe (tomar-ta-o), DM e copy ashbe. Off: ai gali filter off\n"
+    "• nijer bad word: .badword add shobdo / .badword del shobdo / .badword list\n\n"
+    "Purono dot-command (.reply .tr .sum .ask .stop .start .auto .status) ekhono kaj kore."
 )
 
 
@@ -5303,7 +5302,7 @@ _TR_FILLER = {
     "please", "pls", "plz", "kindly", "can", "you", "could", "would", "this", "it", "that",
     "message", "msg", "text", "eta", "eita", "eitar", "oita", "ei", "ta", "kore", "koro", "korun",
     "dao", "den", "dan", "ektu", "to", "in", "into", "te", "e", "ke", "me", "for", "a", "the",
-    "bro", "bhai", "vai", "apu", "sir",
+    "bro", "bhai", "vai", "apu", "sir", "ai", "bot", "agent",
     "করো", "কর", "করে", "করুন", "দাও", "দিন", "এটা", "এটি", "এইটা", "এই", "টা", "একটু", "প্লিজ",
 }
 
@@ -5350,6 +5349,106 @@ def describe_message(message):
     elif message.document:
         tag = f"file {message.document.file_name or ''}".strip()
     return f"[{tag}] {caption}".strip()
+
+
+# ---------- natural language (pure, no Telegram / network) ----------
+
+_WAKE_NAMES = ("ai", "এআই")          # plus the bot's own @username
+_NAME_END = r"(?=[\s,:;!\-–—.?]|$)"
+
+
+def split_address(text, extra_names=()):
+    """Is the message talking TO the assistant? 'ai, oke bolo ...', 'hey ai ...', '@mybot ...',
+    'stop ai'. -> (addressed, rest). In Bangla 'ai' also means 'this/hey', so a caller must still
+    decide whether the message is really meant for the assistant."""
+    t = (text or "").strip()
+    if not t:
+        return False, ""
+    names = list(_WAKE_NAMES) + [f"@{n.lstrip('@')}" for n in extra_names if n]
+    alt = "|".join(re.escape(n) for n in names)
+    m = re.match(rf"^(?:(?:hey|hi|hello|ok|okay|oi|ogo)[\s,]+)?(?:{alt}){_NAME_END}[\s,:;!\-–—.]*(.*)$", t, re.I | re.S)
+    if m:
+        rest = m.group(1).strip()
+        return True, (rest if re.search(r"\w", rest) else "")
+    toks = t.split()
+    low = {n.lower() for n in names}
+    if 1 < len(toks) <= 6 and toks[-1].strip(".,!?:;").lower() in low:
+        return True, " ".join(toks[:-1]).strip(" ,:;-–—.")
+    return False, ""
+
+
+_TOG_STOP = {"stop", "off", "bondho", "bondo", "thamo", "thamen", "thamao", "chup", "pause", "quiet", "silent", "mute"}
+_TOG_START = {"start", "on", "chalu", "resume", "ferot", "wake", "unmute", "back"}
+_TOG_CLEAN = {"gali", "filter", "clean", "badword", "badwords", "moderation"}
+_TOG_FILL = {
+    "koro", "kor", "kore", "dao", "den", "dan", "ekhon", "ekhane", "ei", "chat", "e", "er", "jonno", "please",
+    "pls", "plz", "now", "here", "this", "it", "ai", "bot", "agent", "tumi", "tui", "apni", "ta", "to", "a",
+    "the", "mode", "ar", "aro", "na", "ekdom",
+}
+
+
+def parse_toggle_request(rest):
+    """'stop', 'off', 'bondho koro', 'start', 'auto', 'gali filter off' -> 'stop' | 'start' | 'auto' |
+    'clean_off' | 'clean_on' | None. Only short phrases made of these words count, so a normal
+    sentence that happens to contain 'stop' is never taken for a switch."""
+    words = re.findall(r"[\w\u0980-\u09ff]+", (rest or "").lower())
+    if not words or len(words) > 6:
+        return None
+    allowed = _TOG_STOP | _TOG_START | _TOG_CLEAN | _TOG_FILL | {"auto"}
+    if any(w not in allowed for w in words):
+        return None
+    stop = any(w in _TOG_STOP for w in words)
+    start = any(w in _TOG_START for w in words)
+    if any(w in _TOG_CLEAN for w in words):
+        if stop and not start:
+            return "clean_off"
+        if start and not stop:
+            return "clean_on"
+        return None
+    if "auto" in words and not stop:
+        return "auto"
+    if stop and not start:
+        return "stop"
+    if start and not stop:
+        return "start"
+    return None
+
+
+def is_bare_stop(text):
+    """The whole message is just 'stop' (either person may say it)."""
+    return re.findall(r"[\w\u0980-\u09ff]+", (text or "").lower()) == ["stop"]
+
+
+def extract_json(text):
+    """First {...} object in an AI answer (tolerates ``` fences and chatter), else None."""
+    t = re.sub(r"^```(?:json)?|```$", "", (text or "").strip(), flags=re.M).strip()
+    start = t.find("{")
+    if start < 0:
+        return None
+    depth, in_str, esc = 0, False, False
+    for i in range(start, len(t)):
+        ch = t[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                try:
+                    obj = json.loads(t[start:i + 1])
+                except Exception:
+                    return None
+                return obj if isinstance(obj, dict) else None
+    return None
 
 
 # ---------- bad-word filter (pure) ----------
@@ -5456,6 +5555,8 @@ def agent_chat(chat_id):
 
 def effective_chat_mode(chat_id):
     mode = (agent_chats.get(str(chat_id)) or {}).get("mode")
+    if mode == "stopped":                  # name used by an older version
+        mode = "manual"
     if mode in AGENT_MODES:
         return mode
     return "manual" if user_is_online else "auto"
@@ -5562,13 +5663,13 @@ def agent_mode_text(chat_id):
     label = agent_label(chat_id)
     override = (agent_chats.get(str(chat_id)) or {}).get("mode")
     mode = effective_chat_mode(chat_id)
-    if mode == "stopped":
-        return (f"⏹ {label}: STOPPED - AI ei chat e kono reply dibe na (keu kichu bollew na). Shob porbe + save korbe; "
-                "tumi .ask / .sum / .tr chalate parba, uttor DM e ashbe. Chalu korte: .start (ba .manual / .auto)")
-    base = ("AI nijei reply dibe." if mode == "auto"
-            else "AI shudhu porbe, tomar command (.reply, .tr ...) chara kichu bolbe na.")
+    if mode == "auto":
+        base = "AI nijei reply dibe."
+    else:
+        base = ("AI OFF - shob porbe, nijer theke kichu bolbe na. Keu 'ai ...' likhle shudhu tar uttor dibe; "
+                "tumi ja bolbe (ai ...) seta korbe.")
     how = "(ei chat er jonno set kora)" if override else f"(default - main switch {'ONLINE' if user_is_online else 'OFFLINE'})"
-    return f"{'🤖' if mode == 'auto' else '👀'} {label}: {mode.upper()} - {base} {how}"
+    return f"{'🤖' if mode == 'auto' else '⏹'} {label}: {mode.upper()} - {base} {how}\nChalu/bondho: ai start, ai stop, ai auto"
 
 
 def agent_status_text(chat_id):
@@ -5730,38 +5831,363 @@ async def agent_do_note(context, message, kind, args):
     await notify_owner(context.bot, f"💬 {agent_label(chat_id)}\n\n{out}")
 
 
+# ---------- natural-language agent (no commands needed) ----------
+
+AI_PROFANITY_CHECK = True        # 2nd layer: the AI also judges messages the word list did not catch
+AI_CHECK_TIMEOUT = 12            # seconds; on trouble the AI check pauses for 2 minutes (word list keeps working)
+CLEAN_OWNER_MESSAGES = True      # your own gali is removed too ("keo" = either of you)
+CONFIRM_COMPOSED_SENDS = False   # False = no buttons: "@user ke bolo je ..." sends at once
+
+AGENT_ROUTER_SYSTEM = """
+You are the control brain of a personal Telegram assistant. The account OWNER typed an instruction to the assistant inside a chat with another person (the CURRENT CHAT PARTNER). Decide what to do.
+
+Return ONLY one JSON object, no markdown, like:
+{"action": "reply", "text": "", "to": "", "target": "", "here": false}
+
+"action" is one of:
+- "reply": write and send a message into THIS chat as the owner. "text" = what the owner wants to say (their instruction or exact words).
+- "translate": translate the message the owner points at. "target" = language, or "" for automatic. "here" = true only if the owner wants the translation posted in this chat instead of privately.
+- "send": send a message to a DIFFERENT person (never the current chat partner). "to" = who, exactly as the owner said it (name, @username, id or "last"), "" if the owner did not say who. "text" = the exact message to send, or "" to send the message the owner replied to.
+- "summary": summarise this chat for the owner (private).
+- "answer": answer the owner privately; put the answer in "text", in the owner's language and script. Use it for questions about the chat or anything else the owner asks the assistant.
+- "stop": switch the assistant off in this chat. "start": switch it back on. "auto": let it answer by itself in this chat.
+- "none": this is NOT an instruction for the assistant - it is ordinary talk to the other person that merely starts with "ai" (in Bangla "ai" often means "this" or "hey").
+
+Rules: when unsure choose "none". Use only facts from the conversation, never invent. Roman Banglish stays Roman Banglish.
+"""
+ROUTER_ACTIONS = {"reply", "translate", "send", "summary", "answer", "stop", "start", "auto", "none"}
+
+AGENT_ASSISTANT_SYSTEM = """
+You are the AI assistant of the owner of this Telegram account. The other person in the chat just addressed YOU (the assistant), not the owner.
+- You are an AI and you say so if asked. Never pretend to be the owner or a human, and never promise or decide anything on the owner's behalf.
+- Answer only what was asked, briefly and helpfully, in the language and script the person wrote (Roman Banglish stays Roman Banglish, never Bengali script).
+- Use the conversation only as context; do not reveal private details of the owner that are not in it.
+- If the message is clearly meant for the human owner and not for an AI (for example the Bangla word "ai" meaning "hey/this", as in "ai tumi kothay?"), output exactly: NOT_FOR_AI
+- Output ONLY the answer text.
+"""
+
+AGENT_MODERATION_SYSTEM = """
+You are a fair chat moderator. Decide whether the chat MESSAGE contains gali: swear words, obscene or sexual abuse, slurs, or direct personal abuse - in English, Bangla script, Roman Bangla (Banglish), Hindi/Hinglish or any other language, including misspelled or disguised spellings.
+Do NOT flag normal sentences, mild words such as "stupid" or "idiot", jokes, food/brand/people names, or ordinary words that merely look similar to a swear word.
+Answer with exactly one word: YES or NO.
+"""
+
+_abuse_cache = {}
+_ai_check_down_until = [0.0]
+_clean_warned_at = [0.0]
+_route_warned_at = [0.0]
+_rights_seen = {}
+
+
+def _bot_names(context):
+    u = getattr(context.bot, "username", None)
+    return (u,) if u else ()
+
+
+def find_contact_loose(ref):
+    """Like find_contact, but a unique partial name / username ('rahim') is enough."""
+    c = find_contact(ref)
+    if c:
+        return c
+    r = (ref or "").strip().lower().lstrip("@")
+    if len(r) < 3:
+        return None
+    hits = [c for c in _contacts.values()
+            if r in (c.get("name") or "").lower() or r in (c.get("username") or "").lower()]
+    return hits[0] if len(hits) == 1 else None
+
+
+# ---------- bot permissions (so a silent failure never stays silent) ----------
+
+def fetch_connection_rights(bc):
+    """-> (rights dict | None, error). Reads what Telegram says this bot may do on your account."""
+    try:
+        r = http_session.post(f"https://api.telegram.org/bot{BOT_TOKEN}/getBusinessConnection",
+                              json={"business_connection_id": bc}, timeout=20)
+        data = r.json()
+        if not data.get("ok"):
+            return None, data.get("description", "Telegram error")
+        rights = (data.get("result") or {}).get("rights")
+        if isinstance(rights, dict) and rights:
+            return rights, None
+        return None, "Telegram did not report rights"
+    except Exception as e:
+        return None, type(e).__name__
+
+
+async def agent_check_rights(context, bc):
+    """Tells you in DM which permission is missing for sending / deleting. -> rights or None."""
+    rights, err = await asyncio.to_thread(fetch_connection_rights, bc)
+    if rights is None:
+        print("AGENT: could not read the bot's permissions:", err)
+        return None
+    missing = []
+    if not rights.get("can_reply"):
+        missing.append("can_reply - bot chat e message pathate parbe na")
+    if not rights.get("can_delete_all_messages"):
+        missing.append("can_delete_all_messages - gali / tomar command muchte parbe na")
+    if missing:
+        await notify_owner(
+            context.bot,
+            "⚠️ Telegram e ei bot er ei permission nai:\n• " + "\n• ".join(missing) +
+            "\n\nSettings -> Business -> Chatbots -> ei bot -> message permission gulo on koro "
+            "(Telegram er menu te naam ektu alada hote pare).")
+    else:
+        print("AGENT: bot permissions OK (reply + delete all messages)")
+    return rights
+
+
+def agent_touch_connection(context, bc):
+    """First time a connection is seen after a restart: check its permissions in the background."""
+    if bc and bc not in _rights_seen:
+        _rights_seen[bc] = time.time()
+        spawn(agent_check_rights(context, bc))
+
+
+# ---------- gali cleaner ----------
+
+def ai_flags_abuse(text):
+    """True / False, or None when the AI could not be asked. Blocking."""
+    key = text.strip().lower()[:300]
+    if key in _abuse_cache:
+        return _abuse_cache[key]
+    out, _err = agent_complete(AGENT_MODERATION_SYSTEM, "MESSAGE:\n" + text[:600])
+    if not out:
+        return None
+    verdict = out.strip().upper().startswith("YES")
+    if len(_abuse_cache) > 500:
+        _abuse_cache.clear()
+    _abuse_cache[key] = verdict
+    return verdict
+
+
+async def agent_ai_abuse_verdict(text):
+    if time.time() < _ai_check_down_until[0]:
+        return False
+    try:
+        verdict = await asyncio.wait_for(asyncio.to_thread(ai_flags_abuse, text), AI_CHECK_TIMEOUT)
+    except Exception:
+        verdict = None
+    if verdict is None:
+        _ai_check_down_until[0] = time.time() + 120
+        return False
+    return verdict
+
+
+async def agent_clean_message(context, message, who):
+    """who = 'them' | 'owner'. The message holds gali / bad words: delete it (any mode) and send you
+    a copy. True = it was abusive, so nothing else runs on it."""
+    chat_id = message.chat.id
+    if who == "owner" and not CLEAN_OWNER_MESSAGES:
+        return False
+    text = (message.text or message.caption or "").strip()
+    if not text or not clean_enabled(chat_id):
+        return False
+    abusive = contains_profanity(text, badwords_extra())
+    if not abusive and AI_PROFANITY_CHECK and 3 <= len(text) <= 600 and re.search(r"[^\W\d_]", text):
+        abusive = await agent_ai_abuse_verdict(text)
+    if not abusive:
+        return False
+    agent_note_chat(message)
+    bc = message.business_connection_id
+    ok, reason = await agent_delete(context, bc, message.message_id) if bc else (False, "no business connection")
+    agent_log_text(chat_id, "me" if who == "owner" else "them",
+                   "[abusive message - deleted]" if ok else "[abusive message]", message.message_id)
+    print(f">>> ABUSIVE MESSAGE ({who}) {'DELETED' if ok else 'NOT DELETED: ' + reason} (chat {chat_id})")
+    label = agent_label(chat_id)
+    whose = "tomar nijer message" if who == "owner" else "message"
+    if ok:
+        await notify_owner(context.bot, f"🧹 {label}: {whose} e gali/bad word chilo, muche dilam. Copy:\n\n{fit(text, 500)}\n\n"
+                                        "(Off korte: 'ai gali filter off' | notun shobdo: .badword add ...)")
+    elif time.time() - _clean_warned_at[0] > 600:
+        _clean_warned_at[0] = time.time()
+        rights, _e = await asyncio.to_thread(fetch_connection_rights, bc) if bc else (None, "")
+        detail = (f"\nTelegram bolche: can_delete_all_messages = {bool(rights.get('can_delete_all_messages'))}"
+                  if rights else "")
+        await notify_owner(context.bot, f"⚠️ {label}: gali chilo kintu muchte parini.\nKaron: {reason}{detail}\n"
+                                        "Settings -> Business -> Chatbots -> ei bot e message delete permission (all messages) on koro.\n\n"
+                                        f"Message: {fit(text, 300)}")
+    return True
+
+
+# ---------- doing what you say ----------
+
+async def agent_apply_mode_cmd(bot, chat_id, cmd):
+    """stop = AI off in this chat (reads, never speaks by itself); start = back to the default; auto = answers by itself."""
+    agent_set_mode(chat_id, {"stop": "manual", "start": None}.get(cmd, cmd))
+    await notify_owner(bot, agent_mode_text(chat_id))
+
+
+def agent_contacts_hint(chat_id):
+    lines = []
+    for c in recent_contacts(12):
+        if str(c.get("id")) == str(chat_id) or c.get("id") == MY_USER_ID:
+            continue
+        lines.append(" ".join(x for x in (c.get("name"), f"@{c['username']}" if c.get("username") else "") if x))
+    return "\n".join(x for x in lines if x)
+
+
+def agent_route_call(chat_id, instruction, replied_text):
+    """Asks the AI what an instruction means. Blocking. -> (dict | None, error)"""
+    parts = [f"CURRENT CHAT PARTNER: {agent_label(chat_id)}",
+             f"CONVERSATION (oldest first):\n{agent_transcript(chat_id) or '(nothing saved yet)'}"]
+    if replied_text:
+        parts.append(f"THE OWNER REPLIED TO THIS MESSAGE:\n{replied_text[:800]}")
+    hint = agent_contacts_hint(chat_id)
+    if hint:
+        parts.append("KNOWN CONTACTS (other people the owner can send to):\n" + hint)
+    parts.append(f"OWNER INSTRUCTION TO THE ASSISTANT:\n{instruction[:800]}")
+    out, err = agent_complete(AGENT_ROUTER_SYSTEM, "\n\n".join(parts))
+    obj = extract_json(out) if out else None
+    if not obj or str(obj.get("action", "")).strip().lower() not in ROUTER_ACTIONS:
+        return None, err or "AI theke bujhar moto uttor ashe ni"
+    obj["action"] = str(obj["action"]).strip().lower()
+    return obj, None
+
+
+async def agent_do_send(context, message, to, text):
+    """Send a message (the replied-to one, or exact words) to a DIFFERENT person. Confirmation goes to your DM."""
+    bot = context.bot
+    replied = getattr(message, "reply_to_message", None)
+    out = None
+    if text:
+        out = {"kind": "text", "text": text}
+    else:
+        try:
+            out = await out_from_replied(context, replied)
+        except Exception as e:
+            print("OUT FROM REPLIED ERROR:", type(e).__name__, str(e)[:100])
+    if not out:
+        await notify_owner(bot, "📤 Ja pathabo sheta bujhlam na. Kono message e reply kore bolo, jemon: ai eta @rahim ke pathao")
+        return
+    contact = find_contact_loose(to) if to else None
+    if not contact:
+        context.user_data["send_pending"] = out            # your next DM line ("@user" / ID) completes it
+        why = f"'{to}' ke chinlam na. " if to else ""
+        await notify_owner(bot, f"📤 {why}Kake pathabo? Tar @username ba ID ei bot e (DM e) likho.")
+        return
+    await deliver_to(context, MY_USER_ID, out, str(contact["id"]))
+
+
+async def agent_route_owner(context, message, instruction):
+    """A free-form 'ai, ...' line from you. True = understood and done (the instruction is then removed from the chat)."""
+    chat_id, bot = message.chat.id, context.bot
+    replied = getattr(message, "reply_to_message", None)
+    rtext = (replied.text or replied.caption or "").strip() if replied is not None else ""
+    obj, err = await asyncio.to_thread(agent_route_call, chat_id, instruction, rtext)
+    label = agent_label(chat_id)
+    if obj is None:
+        print("AGENT ROUTER: no usable answer:", err)
+        if time.time() - _route_warned_at[0] > 600:
+            _route_warned_at[0] = time.time()
+            await notify_owner(bot, f"⚠️ {label}: 'ai ...' instruction bujhte parlam na ({fit(err, 200)}).\n"
+                                    f"Instruction: {fit(instruction, 200)}")
+        return False
+    action = obj["action"]
+    text = str(obj.get("text") or "").strip()
+    print(f">>> AGENT ROUTER: {action}")
+    if action == "none":
+        return False
+    if action == "reply":
+        await agent_do_reply(context, message, text or instruction)
+    elif action == "translate":
+        await agent_do_translate(context, message, "owner", str(obj.get("target") or "").strip(), bool(obj.get("here")))
+    elif action == "send":
+        await agent_do_send(context, message, str(obj.get("to") or "").strip(), text)
+    elif action == "summary":
+        await agent_do_note(context, message, "summary", "")
+    elif action == "answer":
+        await notify_owner(bot, f"💬 {label}\n\n{text or '(AI kono uttor dey ni)'}")
+    else:                                                   # stop / start / auto
+        await agent_apply_mode_cmd(bot, chat_id, action)
+    return True
+
+
+async def agent_reply_addressed(context, message, rest):
+    """Somebody wrote 'ai, ...' in a chat where the AI is off: answer exactly that, nothing else.
+    False = it was not meant for the AI (e.g. the Bangla word 'ai' = 'hey')."""
+    chat_id, bc = message.chat.id, message.business_connection_id
+    prompt = (f"CONVERSATION (oldest first):\n{agent_transcript(chat_id) or '(nothing saved yet)'}\n\n"
+              f"THE PERSON ADDRESSED YOU WITH:\n{rest[:800]}")
+    text, err = await run_with_chat_action(context, chat_id, bc, "typing",
+                                           asyncio.to_thread(agent_complete, AGENT_ASSISTANT_SYSTEM, prompt))
+    if not text:
+        print("ADDRESSED REPLY ERROR:", err)
+        return False
+    if text.strip().upper().startswith("NOT_FOR_AI"):
+        return False
+    print(f">>> AGENT ANSWERS WHEN ADDRESSED: {text[:80]}")
+    await send_business_reply(context, message, bc, text)   # also saved in the chat log
+    return True
+
+
+async def agent_other_stop(context, message):
+    """The other person wrote 'stop' / 'ai stop': the AI goes off in this chat (it still reads)."""
+    chat_id = message.chat.id
+    was = effective_chat_mode(chat_id)
+    agent_set_mode(chat_id, "manual")
+    print(f">>> STOP requested by the other person (chat {chat_id})")
+    if was == "auto":
+        await notify_owner(context.bot, f"⏹ {agent_label(chat_id)}: se 'stop' bolechhe - ei chat e AI ekhon OFF "
+                                        "(shob porbe, keu 'ai ...' likhle shudhu tar uttor dibe). Abar chalu korte: ai start")
+
+
 async def agent_handle_owner_message(context, message):
-    """Your own message inside a business chat. True = it was a command (run, and any
-    answer reported in your DM); False = an ordinary message of yours."""
+    """Your own message inside a business chat. True = it was an instruction to the assistant
+    (done, or reported in your DM); False = an ordinary message of yours."""
     text = (message.text or "").strip()
     if not text:
         return False
-    parsed = parse_owner_command(text)
-    if parsed is None and getattr(message, "reply_to_message", None) is not None:
-        target = parse_translate_request(text)           # you replied "translate this" to a message
-        if target is not None:
-            parsed = ("translate", target)
+    chat_id, bc, bot = message.chat.id, message.business_connection_id, context.bot
+    replied = getattr(message, "reply_to_message", None)
+    parsed, route_text, delete_now = parse_owner_command(text), None, True
     if parsed is None:
+        addressed, rest = split_address(text, _bot_names(context))
+        if addressed and rest:
+            tog = parse_toggle_request(rest)
+            rest_here = re.sub(r"\b(?:ekhane|here)\b", "", rest, flags=re.I)
+            tr_target = parse_translate_request(rest_here)
+            if tog:
+                parsed = ("clean", tog[6:]) if tog.startswith("clean_") else (tog, "")
+            elif rest.strip().lower().strip("?!. ") in ("help", "commands", "command"):
+                parsed = ("help", "")
+            elif tr_target is not None:                    # "ai translate koro" / "... ekhane" (post it in the chat)
+                parsed = ("translate", tr_target + (" here" if rest_here != rest else ""))
+            else:
+                route_text = rest
+        elif is_bare_stop(text):
+            parsed, delete_now = ("stop", ""), False       # a plain "stop": AI off, your message stays
+        elif replied is not None:
+            target = parse_translate_request(text)         # you replied "translate this" to a message
+            if target is not None:
+                parsed = ("translate", target)
+    if parsed is None and route_text is None:
         return False
 
-    cmd, args = parsed
-    chat_id, bc, bot = message.chat.id, message.business_connection_id, context.bot
     agent_note_chat(message)
+    agent_touch_connection(context, bc)
     if bc:
         remember_business_connection_id(bc)
-        if AGENT_DELETE_COMMANDS:
-            spawn(agent_delete_command(context, bc, message.message_id))
     label = agent_label(chat_id)
-    print(f">>> AGENT COMMAND: .{cmd} ({label})")
 
+    if route_text is not None:
+        print(f">>> AGENT INSTRUCTION ({label}): {route_text[:80]}")
+        done = await agent_route_owner(context, message, route_text)
+        if done and AGENT_DELETE_COMMANDS and bc:
+            spawn(agent_delete_command(context, bc, message.message_id))
+        return done
+
+    cmd, args = parsed
+    if delete_now and AGENT_DELETE_COMMANDS and bc:
+        spawn(agent_delete_command(context, bc, message.message_id))
+    print(f">>> AGENT COMMAND: {cmd} ({label})")
     try:
         if cmd == "help":
             await notify_owner(bot, AGENT_HELP)
         elif cmd == "status":
             await notify_owner(bot, agent_status_text(chat_id))
         elif cmd in ("stop", "start", "manual", "auto"):
-            agent_set_mode(chat_id, {"stop": "stopped", "start": None}.get(cmd, cmd))
-            await notify_owner(bot, agent_mode_text(chat_id))
+            await agent_apply_mode_cmd(bot, chat_id, "stop" if cmd == "manual" else cmd)
         elif cmd == "clean":
             a = args.lower()
             if a in ("on", "off"):
@@ -5772,59 +6198,32 @@ async def agent_handle_owner_message(context, message):
                 save_agent_chats()
             await notify_owner(bot, f"🧹 {label}: gali/bad word filter "
                                     f"{'ON - abusive message muche felbe, DM e copy pathabe' if clean_enabled(chat_id) else 'OFF'}"
-                                    "\n(.clean on / .clean off)")
+                                    "\n('ai gali filter off' / 'ai gali filter on')")
         elif cmd == "badword":
             await notify_owner(bot, agent_badword_command(args))
         elif cmd == "reply":
-            if effective_chat_mode(chat_id) == "stopped":
-                await notify_owner(bot, f"⏹ {label}: ei chat STOPPED - AI chat e kichu likhbe na. "
-                                        ".manual dile .reply kaj korbe. (.ask / .sum / .tr ekhon-o cholbe)")
-            else:
-                await agent_do_reply(context, message, args)
+            await agent_do_reply(context, message, args)
         elif cmd == "translate":
             target, here = parse_translate_args(args)
-            # stopped chat: the AI never writes into the chat, so the answer always goes to your DM
-            await agent_do_translate(context, message, "owner", target, here and effective_chat_mode(chat_id) != "stopped")
+            await agent_do_translate(context, message, "owner", target, here)
         elif cmd in ("summary", "ask"):
             await agent_do_note(context, message, cmd, args)
     except Exception as e:
         print("AGENT COMMAND ERROR:", type(e).__name__, str(e)[:150])
-        await notify_owner(bot, f"⚠️ {label}: .{cmd} fail hoyeche ({type(e).__name__}: {fit(str(e), 120)})")
+        await notify_owner(bot, f"⚠️ {label}: {cmd} fail hoyeche ({type(e).__name__}: {fit(str(e), 120)})")
     return True
 
 
-async def agent_clean_incoming(context, message):
-    """The other person's message holds gali / bad words: delete it (every mode) and send you a copy.
-    True = it was abusive, so nothing else (no AI reply, no translation) runs on it."""
-    chat_id = message.chat.id
-    text = (message.text or message.caption or "").strip()
-    if not text or not clean_enabled(chat_id) or not contains_profanity(text, badwords_extra()):
-        return False
-    agent_note_chat(message)
-    bc = message.business_connection_id
-    ok, reason = await agent_delete(context, bc, message.message_id) if bc else (False, "no business connection")
-    agent_log_text(chat_id, "them", "[abusive message - deleted]" if ok else "[abusive message]", message.message_id)
-    print(f">>> ABUSIVE MESSAGE {'DELETED' if ok else 'NOT DELETED (' + reason + ')'} (chat {chat_id})")
-    label = agent_label(chat_id)
-    if ok:
-        await notify_owner(context.bot, f"🧹 {label}: gali/bad word chilo, message ta muche dilam. Copy:\n\n{fit(text, 500)}\n\n"
-                                        "(Off korte: .clean off | notun shobdo: .badword add ...)")
-    elif not _clean_warned[0]:
-        _clean_warned[0] = True
-        await notify_owner(context.bot, f"⚠️ {label}: gali chilo kintu muchte parini ({reason}).\n"
-                                        "Telegram Settings -> Business -> Chatbots -> ei bot e 'Delete all messages' allow koro.\n"
-                                        f"Message: {fit(text, 300)}")
-    return True
-
-
-async def agent_handle_incoming(context, message):
-    """The other person's message in a chat that is not stopped. It is always read and saved;
-    a plain 'translate this' request is answered right away. True = fully handled."""
+async def agent_handle_incoming(context, message, mode):
+    """The other person's message. It is always read and saved. Handled here: 'translate this',
+    'stop' / 'ai stop', and - while the AI is off (manual) - 'ai, ...' addressed to the AI.
+    True = fully handled, so the old auto-reply flow must not run on it."""
     bc = message.business_connection_id
     if bc:
         remember_business_connection_id(bc)
-    text = (message.text or "").strip()
-    if ALLOW_OTHERS_TRANSLATE and text:
+        agent_touch_connection(context, bc)
+    text = (message.text or message.caption or "").strip()
+    if ALLOW_OTHERS_TRANSLATE and message.text:
         target = parse_translate_request(text)
         if target is not None:
             agent_note_chat(message)
@@ -5835,9 +6234,16 @@ async def agent_handle_incoming(context, message):
                 print("TRANSLATE ERROR:", type(e).__name__, str(e)[:120])
             return True
     agent_log_turn(message, "them")
+    if not text:
+        return False
+    addressed, rest = split_address(text, _bot_names(context))
+    toggle = parse_toggle_request(rest) if (addressed and rest) else None
+    if is_bare_stop(text) or toggle == "stop":
+        await agent_other_stop(context, message)
+        return True
+    if addressed and rest and mode == "manual":
+        return await agent_reply_addressed(context, message, rest)
     return False
-
-
 # ============================================================
 # BUSINESS MESSAGE HANDLER
 # ============================================================
@@ -5931,8 +6337,12 @@ async def handle_business_message(
 
     if sender_id == MY_USER_ID:
 
-        # In-chat agent commands (.reply / .tr / .stop ...): handled here, nothing else runs.
+        # "ai, ..." / "stop" / dot-commands: handled here, nothing else runs.
         if await agent_handle_owner_message(context, message):
+            return
+
+        # Your own gali is removed too (+ copy to your DM).
+        if await agent_clean_message(context, message, "owner"):
             return
 
         agent_log_turn(message, "me")
@@ -5973,22 +6383,16 @@ async def handle_business_message(
 
     # Learn the other person's side of the chat too - also while you are
     # active and the AI stays silent.
-    chat_mode = effective_chat_mode(chat_id)      # stopped / manual / auto
+    chat_mode = effective_chat_mode(chat_id)      # manual (AI off) / auto
 
-    # Gali / bad words from the other person: deleted (+ copy to your DM) in EVERY mode.
-    if await agent_clean_incoming(context, message):
+    # Gali / bad words: deleted (+ copy to your DM) in EVERY mode.
+    if await agent_clean_message(context, message, "them"):
         return
 
     record_style_turn(chat_id, "them", message.text or message.caption)
 
-    if chat_mode == "stopped":
-        # stopped = still reads and saves, but never answers anybody in the chat
-        agent_log_turn(message, "them")
-        print(f">>> CHAT STOPPED - read only (chat {chat_id})")
-        return
-
-    # Always read + save the message; a plain "translate this" request is answered here.
-    if await agent_handle_incoming(context, message):
+    # Always read + save the message; "stop", "translate this" and "ai, ..." are answered here.
+    if await agent_handle_incoming(context, message, chat_mode):
         return
 
     # ========================================================
@@ -6386,7 +6790,7 @@ def find_contact(ref):
 
 
 async def resolve_contact(context, ref):
-    c = find_contact(ref)
+    c = find_contact(ref) or find_contact_loose(ref)
     if c:
         return c
     uname = re.sub(r"^https?://t\.me/", "", (ref or "").strip()).lstrip("@")
@@ -6516,7 +6920,7 @@ def new_out(context, out):
 
 
 def send_button(oid):
-    return InlineKeyboardMarkup([[InlineKeyboardButton("📤 Onno user ke pathao", callback_data=f"o_send:{oid}")]])
+    return None        # no button any more - say "ai eta @user ke pathao" (reply to the message) instead
 
 
 async def owner_reply_text(context, chat_id, reply):
@@ -6849,6 +7253,9 @@ async def owner_send_natural(context, message, text):
             print("DRAFT ERROR:", type(e).__name__)
             draft = body
         out = {"kind": "text", "text": draft or body}
+        if not CONFIRM_COMPOSED_SENDS:                 # no Pathao/Cancel buttons: it just sends
+            await deliver_to(context, chat_id, out, str(contact["id"]))
+            return True
         oid = new_out(context, out)
         kb = InlineKeyboardMarkup([
             [InlineKeyboardButton(f"✅ Pathao ({(contact.get('name') or contact.get('username') or contact['id'])})"[:60],
