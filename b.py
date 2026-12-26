@@ -5604,7 +5604,7 @@ def agent_log_text(chat_id, role, text, message_id=None):
         text = text[:AGENT_TEXT_LIMIT]
         c = agent_chat(chat_id)
         log = c.setdefault("log", [])
-        now = int(time.time())
+        now = time.time()
         if message_id is not None and any(e.get("id") == message_id for e in log[-8:]):
             return
         last = log[-1] if log else None
@@ -5847,7 +5847,7 @@ Return ONLY one JSON object, no markdown, like:
 "action" is one of:
 - "reply": write and send a message into THIS chat as the owner. "text" = what the owner wants to say (their instruction or exact words).
 - "translate": translate the message the owner points at. "target" = language, or "" for automatic. "here" = true only if the owner wants the translation posted in this chat instead of privately.
-- "send": send a message to a DIFFERENT person (never the current chat partner). "to" = who, exactly as the owner said it (name, @username, id or "last"), "" if the owner did not say who. "text" = the exact message to send, or "" to send the message the owner replied to.
+- "send": send a message to a DIFFERENT person (never the current chat partner). "to" = who, exactly as the owner said it (name, @username - copy it exactly -, id, or "last" = the person the owner messaged most recently other than the current chat partner), "" if the owner did not say who. "text" = the exact message to send, or "" to send the message the owner replied to.
 - "summary": summarise this chat for the owner (private).
 - "answer": answer the owner privately; put the answer in "text", in the owner's language and script. Use it for questions about the chat or anything else the owner asks the assistant.
 - "stop": switch the assistant off in this chat. "start": switch it back on. "auto": let it answer by itself in this chat.
@@ -5884,17 +5884,108 @@ def _bot_names(context):
     return (u,) if u else ()
 
 
+_LAST_RX = re.compile(r"^(?:last|latest|shesh|recent|previous|ager)(?:\s+jon)?$", re.I)
+_SEND_PREFIX_RX = re.compile(
+    r"^(?:ei\s+message\s*ta|oi\s+message\s*ta|ei\s+msg\s*ta|oi\s+msg\s*ta|message\s*ta|msg\s*ta|eta|ota|ei|oi|this|that)\s+", re.I)
+
+
+def agent_contact_from_chat(cid):
+    """A contact record for a chat the agent has seen (merged with the contacts file)."""
+    c = dict(_contacts.get(str(cid)) or {})
+    seen = agent_chats.get(str(cid)) or {}
+    c.setdefault("id", int(cid))
+    for key in ("name", "username", "bc"):
+        if seen.get(key) and not c.get(key):
+            c[key] = seen[key]
+    if c.get("bc") and not c.get("chat_id"):
+        c["chat_id"] = int(cid)
+    return c
+
+
+def agent_adopt_contact(c):
+    """Make sure a contact found through the chat log is also in the contacts file (the send code reads it)."""
+    cur = _contacts.setdefault(str(c["id"]), {"id": c["id"]})
+    for key in ("name", "username", "bc", "chat_id"):
+        if c.get(key) and not cur.get(key):
+            cur[key] = c[key]
+    save_contacts()
+
+
+def agent_last_contact(exclude_chat_id=None):
+    """The person YOU messaged most recently (typed yourself or sent through the AI), other than the chat
+    you are in right now. If you messaged nobody else, the newest other chat of any kind; otherwise None
+    (never a guess from the contacts file, so a message cannot go to the wrong person)."""
+    def newest(only_mine):
+        best, best_ts = None, 0.0
+        for cid, c in agent_chats.items():
+            if str(cid) == str(exclude_chat_id) or str(cid) == str(MY_USER_ID):
+                continue
+            ts = max((e.get("ts", 0) for e in (c.get("log") or []) if (e.get("r") == "me" or not only_mine)), default=0)
+            if ts > best_ts:
+                best, best_ts = cid, ts
+        return best
+    cid = newest(True) or newest(False)
+    return agent_contact_from_chat(cid) if cid is not None else None
+
+
+def find_contacts_matching(ref):
+    """Every known person whose name or @username contains `ref` (3+ letters)."""
+    r = (ref or "").strip().lower().lstrip("@")
+    if len(r) < 3:
+        return []
+    pool = {k: dict(v) for k, v in _contacts.items()}
+    for cid in agent_chats:
+        pool.setdefault(str(cid), agent_contact_from_chat(cid))
+    hits = [c for c in pool.values() if c.get("id") != MY_USER_ID
+            and (r in (c.get("name") or "").lower() or r in (c.get("username") or "").lower())]
+    return sorted(hits, key=lambda c: c.get("last", 0), reverse=True)
+
+
 def find_contact_loose(ref):
     """Like find_contact, but a unique partial name / username ('rahim') is enough."""
     c = find_contact(ref)
     if c:
         return c
-    r = (ref or "").strip().lower().lstrip("@")
-    if len(r) < 3:
-        return None
-    hits = [c for c in _contacts.values()
-            if r in (c.get("name") or "").lower() or r in (c.get("username") or "").lower()]
+    hits = find_contacts_matching(ref)
     return hits[0] if len(hits) == 1 else None
+
+
+def agent_resolve_recipient(to, exclude_chat_id):
+    """-> ('ok', contact) | ('ambiguous', [contacts]) | ('none', None).
+    'last' = the person you messaged most recently other than the current chat."""
+    ref = (to or "").strip()
+    if not ref:
+        return "none", None
+    if _LAST_RX.match(ref):
+        c = agent_last_contact(exclude_chat_id)
+        return ("ok", c) if c else ("none", None)
+    c = find_contact(ref)                                   # @username, numeric id, exact name
+    if c:
+        return "ok", c
+    hits = find_contacts_matching(ref)
+    if len(hits) == 1:
+        return "ok", hits[0]
+    if len(hits) > 1:
+        return "ambiguous", hits[:5]
+    return "none", None
+
+
+def parse_plain_send(text, has_reply):
+    """Sending without writing 'ai': 'last ke pathao' / '@rahim ke pathao' / 'eta rahim ke pathao' as a
+    REPLY to a message, or 'send @rahim: kal asbo' / '@rahim ke pathao: kal asbo'. -> (to, body|"") | None.
+    Name-only targets must be people the bot knows, and 'X ke bolo je ...' needs the 'ai' prefix, because
+    that can just be you talking to the person in front of you."""
+    t = _SEND_PREFIX_RX.sub("", (text or "").strip(), count=1)
+    cmd = parse_send_command(t)
+    if not cmd:
+        return None
+    target, body, compose = cmd
+    explicit = target.startswith("@") or bool(re.fullmatch(r"-?\d{5,15}", target)) or bool(_LAST_RX.match(target))
+    if body is None:
+        return (target, "") if has_reply and (explicit or find_contacts_matching(target) or find_contact(target)) else None
+    if compose or not explicit:
+        return None
+    return target, body
 
 
 # ---------- bot permissions (so a silent failure never stays silent) ----------
@@ -6048,6 +6139,7 @@ def agent_route_call(chat_id, instruction, replied_text):
 async def agent_do_send(context, message, to, text):
     """Send a message (the replied-to one, or exact words) to a DIFFERENT person. Confirmation goes to your DM."""
     bot = context.bot
+    chat_id = message.chat.id
     replied = getattr(message, "reply_to_message", None)
     out = None
     if text:
@@ -6060,13 +6152,28 @@ async def agent_do_send(context, message, to, text):
     if not out:
         await notify_owner(bot, "📤 Ja pathabo sheta bujhlam na. Kono message e reply kore bolo, jemon: ai eta @rahim ke pathao")
         return
-    contact = find_contact_loose(to) if to else None
-    if not contact:
-        context.user_data["send_pending"] = out            # your next DM line ("@user" / ID) completes it
-        why = f"'{to}' ke chinlam na. " if to else ""
-        await notify_owner(bot, f"📤 {why}Kake pathabo? Tar @username ba ID ei bot e (DM e) likho.")
+    ref = (to or "").strip()
+    kind, found = agent_resolve_recipient(ref, chat_id)
+    print(f">>> AGENT SEND to {ref or '?'} -> {kind}")
+    if kind == "ok":
+        agent_adopt_contact(found)
+        await deliver_to(context, MY_USER_ID, out, str(found["id"]))
         return
-    await deliver_to(context, MY_USER_ID, out, str(contact["id"]))
+    if kind == "ambiguous":
+        context.user_data["send_pending"] = out
+        names = "\n".join(f"• {contact_label(c)}" for c in found)
+        await notify_owner(bot, f"📤 '{ref}' naam e onek jon ache:\n{names}\n\nKon jon? Tar @username ba ID ei bot e (DM e) likho.")
+        return
+    if _LAST_RX.match(ref):
+        await notify_owner(bot, "📤 Ei chat chara tumi ar kauke message koro ni, tai 'last' ke chinlam na. @username diye bolo.")
+        return
+    if re.fullmatch(r"@?[A-Za-z0-9_]{4,32}|-?\d{5,15}", ref):
+        # not a known contact: try Telegram's own lookup (works only if the bot can see that user); explains if not
+        if await deliver_to(context, MY_USER_ID, out, ref) is False:
+            context.user_data["send_pending"] = out         # a corrected @username / ID in your next DM completes it
+        return
+    context.user_data["send_pending"] = out                 # your next DM line ("@user" / ID) completes it
+    await notify_owner(bot, "📤 Kake pathabo? Tar @username ba ID ei bot e (DM e) likho.")
 
 
 async def agent_route_owner(context, message, instruction):
@@ -6140,7 +6247,7 @@ async def agent_handle_owner_message(context, message):
         return False
     chat_id, bc, bot = message.chat.id, message.business_connection_id, context.bot
     replied = getattr(message, "reply_to_message", None)
-    parsed, route_text, delete_now = parse_owner_command(text), None, True
+    parsed, route_text, delete_now, plain_send = parse_owner_command(text), None, True, None
     if parsed is None:
         addressed, rest = split_address(text, _bot_names(context))
         if addressed and rest:
@@ -6154,14 +6261,18 @@ async def agent_handle_owner_message(context, message):
             elif tr_target is not None:                    # "ai translate koro" / "... ekhane" (post it in the chat)
                 parsed = ("translate", tr_target + (" here" if rest_here != rest else ""))
             else:
-                route_text = rest
+                plain_send = parse_plain_send(rest, replied is not None)    # "ai last ke pathao"
+                if plain_send is None:
+                    route_text = rest
         elif is_bare_stop(text):
             parsed, delete_now = ("stop", ""), False       # a plain "stop": AI off, your message stays
-        elif replied is not None:
-            target = parse_translate_request(text)         # you replied "translate this" to a message
-            if target is not None:
+        else:
+            target = parse_translate_request(text) if replied is not None else None
+            if target is not None:                         # you replied "translate this" to a message
                 parsed = ("translate", target)
-    if parsed is None and route_text is None:
+            else:                                          # "last ke pathao" / "@rahim ke pathao" without writing "ai"
+                plain_send = parse_plain_send(text, replied is not None)
+    if parsed is None and route_text is None and plain_send is None:
         return False
 
     agent_note_chat(message)
@@ -6169,6 +6280,13 @@ async def agent_handle_owner_message(context, message):
     if bc:
         remember_business_connection_id(bc)
     label = agent_label(chat_id)
+
+    if plain_send is not None:
+        print(f">>> AGENT SEND ({label}): {plain_send[0]}")
+        await agent_do_send(context, message, plain_send[0], plain_send[1])
+        if AGENT_DELETE_COMMANDS and bc:
+            spawn(agent_delete_command(context, bc, message.message_id))
+        return True
 
     if route_text is not None:
         print(f">>> AGENT INSTRUCTION ({label}): {route_text[:80]}")
@@ -6776,7 +6894,10 @@ def find_contact(ref):
     ref = re.sub(r"^https?://t\.me/", "", ref)
     if not ref:
         return None
-    if ref.lower() in ("last", "latest", "shesh", "recent"):      # the person who DMed you most recently
+    if ref.lower() in ("last", "latest", "shesh", "recent", "previous", "ager"):      # the chat you were most recently in
+        c = agent_last_contact(None)
+        if c:
+            return c
         rc = [c for c in recent_contacts(50) if c.get("bc")] or recent_contacts(1)
         return rc[0] if rc else None
     if re.fullmatch(r"-?\d{5,15}", ref):
