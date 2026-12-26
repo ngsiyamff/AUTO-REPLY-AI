@@ -3027,7 +3027,7 @@ def is_recent_ai_message(chat_id):
 OWNER_HELP = (
     "\n\n💬 Ekhane jekono message likhle AI reply dibe (chat, chobi banano, task/script, photo dekha/edit).\n"
     "📄 File (code/text/PDF/DOCX) pathao + caption e bolo ki change korbe, AI bolbe ba change kore file ferot dibe.\n"
-    "📤 Pathate: likho \"last ke pathao: text\" / \"@user ke bolo je ...\" / kono message e reply kore \"last ke pathao\" (notun message hishebe jay, forward na). /contacts\n"
+    "📤 Pathate: likho \"@user aitay pathao\" (AI er last answer jabe) / \"@user ke Hi pathao\" / \"last ke pathao: text\" / \"@user ke bolo je ...\" / kono message e reply kore \"last ke pathao\" (notun message hishebe jay, forward na). /contacts\n"
     "💼 Business chat e command lagbe na: 'ai, oke bolo ...', message e reply kore 'ai eta @user ke pathao' / 'ai translate koro', 'stop' / 'ai start' (shob: 'ai help')\n"
     "🧰 Task er jonno alada AI: /taskai (ba provider er bhetor theke). /providers, /settings."
 )
@@ -6136,15 +6136,15 @@ def agent_route_call(chat_id, instruction, replied_text):
     return obj, None
 
 
-async def agent_do_send(context, message, to, text):
-    """Send a message (the replied-to one, or exact words) to a DIFFERENT person. Confirmation goes to your DM."""
+async def agent_do_send(context, message, to, text, out=None):
+    """Send a message (the replied-to one, exact words, or a ready-made `out`) to a DIFFERENT person.
+    Confirmation goes to your DM."""
     bot = context.bot
     chat_id = message.chat.id
     replied = getattr(message, "reply_to_message", None)
-    out = None
-    if text:
+    if out is None and text:
         out = {"kind": "text", "text": text}
-    else:
+    elif out is None:
         try:
             out = await out_from_replied(context, replied)
         except Exception as e:
@@ -6362,6 +6362,154 @@ async def agent_handle_incoming(context, message, mode):
     if addressed and rest and mode == "manual":
         return await agent_reply_addressed(context, message, rest)
     return False
+
+
+# ---------- your private chat with the bot: "@user aitay pathao" ----------
+# Plain words are enough. "this" (aita / eta / it) = the message you replied to, or else the
+# last answer the bot gave you (when it is less than 30 minutes old).
+
+_DM_PRONOUN = {"aita", "aitay", "eta", "etay", "eita", "eitay", "oita", "oitay", "ota", "otay", "this", "it", "that",
+               "ei", "oi", "message", "msg", "ta"}
+_DM_VERB = {"pathao", "pathiye", "pathai", "pathan", "dao", "den", "send", "forward", "koro", "kore", "korun"}
+_DM_FILL = {"ke", "k", "ko", "e", "te", "to", "tahole", "then", "please", "pls", "plz", "ekhon", "abar", "ar", "ekbar",
+            "jon", "tumi", "tui", "apni"}
+_DM_SEND_VERB_RX = re.compile(r"\b(?:pathao|pathiye|pathai|pathan|send|forward|bole\s+dao|janao|janiye)\b|পাঠাও", re.I)
+
+DM_ROUTER_SYSTEM = """
+You are the DM control brain of a personal Telegram assistant. The OWNER wrote to the assistant in their private chat with it. Decide whether the owner wants something SENT to another person.
+
+Return ONLY one JSON object, no markdown, like:
+{"action": "send", "to": "", "text": "", "source": "last_answer"}
+
+- "send": the owner wants a message delivered to someone else.
+  "to" = who, exactly as the owner said it (@username - copy it exactly -, id, a name, or "last" = the person the owner messaged most recently); "" if not said.
+  "text" = the exact words to deliver when the owner gave them (for "@x ke Hi pathao" -> "Hi") or when they are clearly stated in the owner's recent messages; otherwise "".
+  "source": "text" when "text" is filled; "replied" when the owner points at the message they replied to; "last_answer" when they mean "this" (aita / eta / it) = the assistant's last answer.
+- "none": anything else - a question, a request to write or explain something, ordinary chat.
+
+Rules: when unsure choose "none". Never invent the message text.
+"""
+
+
+def _target_known(w):
+    return len(w) >= 3 and bool(find_contact(w) or find_contacts_matching(w))
+
+
+def parse_dm_send(text, has_reply):
+    """'@x aitay pathao' / '@x aita' / 'aita @x ke dao' (-> send "this"), '@x ke Hi pathao' (-> send "Hi").
+    -> (target, body|None) or None. body None = "this". Only short, unmistakable phrases; the rest goes to the AI."""
+    t = (text or "").strip()
+    if not t or len(t) > 300:
+        return None
+    m = re.match(rf"^{_TGT}\s+(?:ke|k|ko)\s+(.+?)\s+(?:pathao|pathiye\s+dao|send\s+koro|send)\s*$", t, re.I | re.S)
+    if m:
+        target, body = m.group(1), m.group(2).strip()
+        explicit = target.startswith("@") or bool(re.fullmatch(r"-?\d{5,15}", target)) or bool(_LAST_RX.match(target))
+        if explicit or _target_known(target):
+            bw = re.findall(r"[\w\u0980-\u09ff]+", body.lower())
+            return (target, None if all(w in _DM_PRONOUN | _DM_FILL for w in bw) else body)
+        return None
+    words = re.findall(r"@[A-Za-z0-9_]{4,32}|-?\d{5,15}|[\w\u0980-\u09ff.]+", t)
+    if not words or len(words) > 8:
+        return None
+    target, cue = None, False
+    for w in words:
+        lw = w.lower()
+        if w.startswith("@") or re.fullmatch(r"-?\d{5,15}", w) or _LAST_RX.match(lw):
+            if target:
+                return None
+            target = w
+        elif lw in _DM_PRONOUN or lw in _DM_VERB:
+            cue = True
+        elif lw in _DM_FILL:
+            continue
+        elif target is None and _target_known(w):
+            target = w
+        else:
+            return None
+    return (target, None) if target and cue else None
+
+
+def dm_send_hint(text):
+    """Cheap gate before asking the AI: a send verb AND something that names a recipient."""
+    t = (text or "").strip()
+    if not t or len(t) > 400 or not _DM_SEND_VERB_RX.search(t):
+        return False
+    if re.search(r"@[A-Za-z0-9_]{4,32}|(?<!\w)-?\d{5,15}(?!\w)", t):
+        return True
+    words = re.findall(r"[\w\u0980-\u09ff]+", t.lower())
+    return any(_LAST_RX.match(w) for w in words) or any(len(w) >= 3 and find_contacts_matching(w) for w in words)
+
+
+def last_answer_out(context, max_age=1800):
+    """The last thing the bot answered you in this private chat (text / photo / file), if it is recent."""
+    outs = (getattr(context, "user_data", None) or {}).get("outs") or {}
+    if not outs:
+        return None
+    last = list(outs.values())[-1]
+    if time.time() - last.get("_ts", 0) > max_age:
+        return None
+    return {k: v for k, v in last.items() if k != "_ts"}
+
+
+def agent_dm_route_call(context, text, replied_text):
+    """Asks the AI whether a DM line is a 'send this to someone' request. Blocking. -> (dict | None, error)"""
+    try:
+        turns = get_history(OWNER_HIST_KEY)[-6:]
+    except Exception:
+        turns = []
+    hist = "\n".join(f"{'OWNER' if h.get('role') == 'user' else 'ASSISTANT'}: {str(h.get('content', ''))[:300]}" for h in turns)
+    parts = [f"RECENT MESSAGES (oldest first):\n{hist or '(none)'}"]
+    if replied_text:
+        parts.append(f"THE OWNER REPLIED TO THIS MESSAGE:\n{replied_text[:800]}")
+    last = last_answer_out(context)
+    if last and last.get("kind") == "text":
+        parts.append(f"THE ASSISTANT'S LAST ANSWER:\n{last['text'][:600]}")
+    hint = agent_contacts_hint(None)
+    if hint:
+        parts.append("KNOWN CONTACTS:\n" + hint)
+    parts.append(f"OWNER MESSAGE:\n{text[:600]}")
+    out, err = agent_complete(DM_ROUTER_SYSTEM, "\n\n".join(parts))
+    obj = extract_json(out) if out else None
+    if not obj:
+        return None, err or "AI theke bujhar moto uttor ashe ni"
+    return obj, None
+
+
+async def agent_dm_send(context, message, text):
+    """Plain-words sending from your private chat with the bot. True = handled (so it is not sent to the
+    AI as an ordinary question)."""
+    replied = getattr(message, "reply_to_message", None)
+    has_reply = replied is not None
+    to, body = "", ""
+    det = parse_dm_send(text, has_reply)
+    if det:
+        to, body = det[0], (det[1] or "")
+    elif dm_send_hint(text):
+        rtext = ((getattr(replied, "text", None) or getattr(replied, "caption", None) or "").strip()) if has_reply else ""
+        obj, err = await asyncio.to_thread(agent_dm_route_call, context, text, rtext)
+        if not obj or str(obj.get("action", "")).strip().lower() != "send":
+            if obj is None:
+                print("DM ROUTER: no usable answer:", err)
+            return False
+        to, body = str(obj.get("to") or "").strip(), str(obj.get("text") or "").strip()
+    else:
+        return False
+    print(f">>> DM SEND to {to or '?'} ({'words' if body else 'replied/last answer'})")
+    out = {"kind": "text", "text": body} if body else None
+    if out is None and has_reply:
+        try:
+            out = await out_from_replied(context, replied)
+        except Exception as e:
+            print("OUT FROM REPLIED ERROR:", type(e).__name__, str(e)[:100])
+    if out is None:
+        out = last_answer_out(context)
+    if not out:
+        await context.bot.send_message(chat_id=message.chat_id,
+                                       text="Ki pathabo bujhlam na - ekta message e reply koro, ba likho: @username ke pathao: tomar kotha")
+        return True
+    await agent_do_send(context, message, to, "", out=out)
+    return True
 # ============================================================
 # BUSINESS MESSAGE HANDLER
 # ============================================================
@@ -7034,6 +7182,7 @@ async def deliver_to(context, chat_id, out, target_text):
 def new_out(context, out):
     oid = int(time.time() * 1000) % 1_000_000_000
     outs = context.user_data.setdefault("outs", {})
+    out["_ts"] = time.time()
     outs[oid] = out
     while len(outs) > OWNER_OUTS_MAX:
         outs.pop(next(iter(outs)))
@@ -7357,7 +7506,7 @@ async def owner_send_natural(context, message, text):
         return False                                   # an ordinary sentence, not a send command
 
     if body is None:                                   # "last ke pathao" as a reply to a message
-        out = await out_from_replied(context, getattr(message, "reply_to_message", None))
+        out = await out_from_replied(context, getattr(message, "reply_to_message", None)) or last_answer_out(context)
         if not out:
             if explicit:
                 await context.bot.send_message(chat_id=chat_id, text="Ja pathabe sheta ke reply kore likho, jemon: last ke pathao")
@@ -7413,6 +7562,9 @@ async def owner_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data.pop("send_pending", None)     # not a target -> normal chat
 
     if await owner_send_natural(context, message, text):      # "last ke pathao: ..." -> new message, not a forward
+        return
+
+    if await agent_dm_send(context, message, text):           # "@user aitay pathao", "@user ke Hi pathao", long sentences
         return
 
     # follow-up about a file: reply to the file message, or "file e X change koro" within 20 min
